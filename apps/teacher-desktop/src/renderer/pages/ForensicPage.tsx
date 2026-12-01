@@ -3,13 +3,16 @@
 // Per-student incident timeline + exports
 // ============================================================
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import { AppShell } from "../components/layout/AppShell";
 import { Card, CardHeader } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
 import { Badge } from "../components/ui/Badge";
 import { useExamStore } from "../store/examStore";
+import { useAuthStore } from "../store/authStore";
+import { useTeacherSocket } from "../hooks/useTeacherSocket";
+import { EVENTS } from "@secureassess/shared";
 import { api } from "../lib/api";
 import { cn, statusBadge, formatDateTime } from "../lib/utils";
 import toast from "react-hot-toast";
@@ -19,8 +22,21 @@ export default function ForensicPage() {
   const { id = "" } = useParams();
   const sessions  = useExamStore((s) => s.sessions);
   const violations = useExamStore((s) => s.violations);
+  const setSessions = useExamStore((s) => s.setSessions);
+  const token = useAuthStore((s) => s.token);
+  const { socket } = useTeacherSocket();
   const [exporting, setExporting] = useState<"marksheet" | "forensic" | "certs" | null>(null);
   const [selectedStudent, setSelectedStudent] = useState<string | null>(null);
+
+  // Audit log is live: join the exam room (violations stream in) and pull the
+  // current session grid when this page is opened directly.
+  useEffect(() => {
+    if (!socket || !id || !token) return;
+    socket.emit(EVENTS.AUTH_TEACHER_JOIN, { token, examId: id }, () => {});
+    socket.emit(EVENTS.TEACHER_REQUEST_GRID, { examId: id }, (resp: any) => {
+      if (resp?.success) setSessions(resp.data.sessions);
+    });
+  }, [socket, id, token, setSessions]);
 
   const handleExport = async (type: "marksheet" | "forensic" | "certs") => {
     setExporting(type);
@@ -34,8 +50,11 @@ export default function ForensicPage() {
         toast.success("Forensic report ready");
         window.open(useAuthStoreUrl() + r.pdf);
       } else {
-        await api.post<{ url: string }>(`/api/export/${id}/certificates`);
-        toast.success("Certificates ready for download");
+        const r = await api.post<{ url: string; zipDownloadToken: string }>(
+          `/api/export/${id}/certificates`
+        );
+        toast.success("Certificate ZIP ready");
+        if (r.url) window.open(useAuthStoreUrl() + r.url);
       }
     } catch (err: any) {
       toast.error(err.message ?? "Export failed");

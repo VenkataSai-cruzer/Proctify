@@ -12,6 +12,7 @@ import path from "path";
 import os from "os";
 import archiver from "archiver";
 import { logger } from "./logger";
+import { getDbPath } from "./dataGuard";
 
 export function registerDiagnosticsIpc(): void {
   ipcMain.handle("diagnostics:export", async (event) => {
@@ -19,7 +20,7 @@ export function registerDiagnosticsIpc(): void {
       // Prompt user for save location
       const result = await dialog.showSaveDialog(BrowserWindow.fromWebContents(event.sender)!, {
         title: "Save Diagnostics Bundle",
-        defaultPath: `secureassess-diagnostics-${new Date().toISOString().slice(0, 10)}.zip`,
+        defaultPath: `proctify-diagnostics-${new Date().toISOString().slice(0, 10)}.zip`,
         filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
       });
 
@@ -56,10 +57,10 @@ export function registerDiagnosticsIpc(): void {
           },
           userData: {
             path: app.getPath("userData"),
-            dbFile: path.join(app.getPath("userData"), "secureassess.db"),
-            dbExists: fs.existsSync(path.join(app.getPath("userData"), "secureassess.db")),
+            dbFile: getDbPath(),
+            dbExists: fs.existsSync(getDbPath()),
             dbSizeKB: (() => {
-              try { return Math.round(fs.statSync(path.join(app.getPath("userData"), "secureassess.db")).size / 1024); }
+              try { return Math.round(fs.statSync(getDbPath()).size / 1024); }
               catch { return 0; }
             })(),
           },

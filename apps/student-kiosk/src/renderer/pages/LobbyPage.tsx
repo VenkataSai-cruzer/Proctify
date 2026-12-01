@@ -153,6 +153,9 @@ export default function LobbyPage() {
 
   // Load machine info from Electron kiosk API (or fallback to env)
   useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
     const init = async () => {
       let serverUrl = "http://secureassess-lab.local:3000";
       let hwToken   = "browser-fallback-token";
@@ -175,9 +178,51 @@ export default function LobbyPage() {
       }
 
       store().setMachineInfo(serverUrl, hwToken, sysNo, mode);
+
+      // A kiosk that starts after the teacher opened the lobby never receives
+      // the original exam:lobbyOpened event — fetch the open exam directly so
+      // the login form is never blocked by a missing examId.
+      const loadOpenExam = async (): Promise<void> => {
+        if (cancelled || useStudentStore.getState().examId) return;
+        try {
+          const res = await fetch(`${serverUrl}/api/public/open-exam`);
+          const data = (await res.json()) as {
+            exam?: {
+              id: string;
+              title: string;
+              subject: string;
+              durationMinutes: number;
+              strictSeatBinding: boolean;
+              lockdownMode: "KIOSK" | "WINDOWED";
+              disqualifyThreshold: number;
+            } | null;
+          };
+          if (cancelled || !data.exam || useStudentStore.getState().examId) return;
+          store().setExamInfo({
+            examId: data.exam.id,
+            examTitle: data.exam.title,
+            examSubject: data.exam.subject,
+            examDurationMinutes: data.exam.durationMinutes,
+            strictSeatBinding: data.exam.strictSeatBinding,
+            lockdownMode: data.exam.lockdownMode,
+            disqualifyThreshold: data.exam.disqualifyThreshold,
+          });
+        } catch {
+          /* server not reachable yet — the connection banner already shows this */
+        }
+      };
+
+      await loadOpenExam();
+      if (!cancelled) {
+        timer = setInterval(() => { void loadOpenExam(); }, 5000);
+      }
     };
-    init();
+    void init();
     nameRef.current?.focus();
+    return () => {
+      cancelled = true;
+      if (timer) clearInterval(timer);
+    };
   }, []);
 
   // If phase advanced to WAITING, switch to waiting room

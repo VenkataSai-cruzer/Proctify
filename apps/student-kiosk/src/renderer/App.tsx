@@ -14,6 +14,7 @@ import LobbyPage       from "./pages/LobbyPage";
 import ExamPage        from "./pages/ExamPage";
 import SubmittedPage   from "./pages/SubmittedPage";
 import { AntiCheatGuard } from "./components/AntiCheatGuard";
+import { ExitGuard } from "./components/ExitGuard";
 import { getSocket }   from "./hooks/useSocket";
 
 // Eagerly initialize the socket so events arrive even before
@@ -41,6 +42,7 @@ function PhaseRouter() {
 export default function App() {
   return (
     <AntiCheatGuard>
+      <ExitGuard />
       <PhaseRouter />
       <Routes>
         <Route path="/"          element={<LobbyPage />} />

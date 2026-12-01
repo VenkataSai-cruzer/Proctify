@@ -57,8 +57,21 @@ function getUpdater() {
 
 export type WindowGetter = () => BrowserWindow | null;
 
+export interface UpdaterHooks {
+  /**
+   * Runs before quitAndInstall(). The embedded API server holds the SQLite
+   * file and the WAL, so it must shut down first or the installer relaunches
+   * into a locked database.
+   */
+  beforeInstall?: () => Promise<void>;
+}
+
 /** Returns a disposer that removes timers/listeners on shutdown. */
-export function initAutoUpdater(getWindow: WindowGetter, serverUrl: string): () => void {
+export function initAutoUpdater(
+  getWindow: WindowGetter,
+  serverUrl: string,
+  hooks: UpdaterHooks = {}
+): () => void {
   const updater = getUpdater();
   if (!updater) return () => undefined;
 
@@ -170,8 +183,18 @@ export function initAutoUpdater(getWindow: WindowGetter, serverUrl: string): () 
     }
   });
 
-  ipcMain.handle("updater:install", () => {
+  ipcMain.handle("updater:install", async () => {
+    logger.info("Updater: shutting down services before install", { channel: UPDATE_CHANNEL });
+    try {
+      await hooks.beforeInstall?.();
+    } catch (err) {
+      logger.warn("Updater: pre-install cleanup failed (continuing)", {
+        error: (err as Error).message,
+      });
+    }
     logger.info("Updater: restarting to install", { channel: UPDATE_CHANNEL });
+    // isSilent=false, isForceRunAfter=true — the NSIS installer relaunches the
+    // app even though the embedded server was just terminated.
     updater.quitAndInstall(false, true);
     return true;
   });

@@ -139,6 +139,26 @@ export function registerCCTVNamespace(nsp: Namespace): void {
         systemNo, violationType, confidence, snapshotBase64, boundingBox, timestamp,
         sessionId: session?.id,
       });
+
+      // Compact alert for toast / sound notifications in the teacher console
+      nsp.server.of("/").emit(EVENTS.CCTV_ALERT, {
+        systemNo,
+        violationType: violationType as never,
+        confidence,
+        message: `Camera detection: ${String(violationType).replace(/_/g, " ")} at ${systemNo}`,
+        timestamp: timestamp ?? new Date().toISOString(),
+      });
+
+      // Proctor alert so the Live Monitor can flash the offending card
+      if (session) {
+        nsp.server.of("/").to(ROOMS.exam(session.examId)).emit(EVENTS.PROCTOR_ALERT, {
+          examId: session.examId,
+          sessionId: session.id,
+          alertType: "CCTV_ALERT",
+          message: `${systemNo} · ${String(violationType).replace(/_/g, " ")}`,
+          timestamp: timestamp ?? new Date().toISOString(),
+        });
+      }
     });
 
     socket.on("cctv:heartbeat", ({ timestamp, activeSessions, detectionLatencyMs }) => {

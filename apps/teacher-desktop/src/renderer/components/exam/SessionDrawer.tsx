@@ -125,8 +125,13 @@ export function SessionDrawer() {
   const { socket }        = useTeacherSocket();
 
   const [forgivingId, setForgivingId] = useState<string | null>(null);
+  const [warningText, setWarningText] = useState("");
+  const [sendingWarning, setSendingWarning] = useState(false);
+  const [locking, setLocking] = useState(false);
+  const beat = useExamStore((s) => (selectedId ? s.beats[selectedId] : undefined));
 
   const session = sessions.find((s) => s.id === selectedId) ?? null;
+  const kioskLocked = beat?.kioskLocked ?? false;
 
   // Sort violations chronologically (oldest first = top of timeline)
   const sessionViolations = violations
@@ -155,6 +160,39 @@ export function SessionDrawer() {
         if (resp.success) toast.success(`+${minutes} min granted`);
       }
     );
+  };
+
+  const handleSendWarning = () => {
+    if (!socket || !session || !activeExam) return;
+    setSendingWarning(true);
+    socket.emit(EVENTS.TEACHER_SEND_WARNING, {
+      examId: activeExam.id,
+      sessionId: session.id,
+      message: warningText,
+    }, (resp: { success: boolean; error?: string }) => {
+      setSendingWarning(false);
+      if (resp.success) {
+        setWarningText("");
+        toast.success(`Warning sent to ${session.systemNo}`);
+      } else {
+        toast.error(resp.error ?? "Warning failed");
+      }
+    });
+  };
+
+  const handleToggleLock = () => {
+    if (!socket || !session || !activeExam) return;
+    setLocking(true);
+    const next = !kioskLocked;
+    socket.emit(EVENTS.TEACHER_LOCK_KIOSK, {
+      examId: activeExam.id,
+      sessionId: session.id,
+      locked: next,
+    }, (resp: { success: boolean; error?: string }) => {
+      setLocking(false);
+      if (resp.success) toast.success(next ? "Kiosk locked" : "Kiosk unlocked");
+      else toast.error(resp.error ?? "Lock failed");
+    });
   };
 
   const handleForgive = (violationId: string) => {
@@ -226,11 +264,41 @@ export function SessionDrawer() {
           </div>
 
           {/* ── Controls ────────────────────────────────────── */}
-          <div className="px-4 py-3 border-b border-[#1F2937]">
-            <p className="text-[10px] text-slate-500 uppercase tracking-wide mb-2">Controls</p>
+          <div className="px-4 py-3 border-b border-[#1F2937] space-y-2">
+            <p className="text-[10px] text-slate-500 uppercase tracking-wide">Controls</p>
+
+            {/* Warning banner */}
+            <div className="flex items-center gap-1.5">
+              <input
+                value={warningText}
+                onChange={(e) => setWarningText(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") handleSendWarning(); }}
+                placeholder="Message to student…"
+                maxLength={140}
+                className="flex-1 min-w-0 bg-[#111827] border border-[#1F2937] rounded-md px-2 py-1 text-[11px] text-white placeholder:text-slate-600 focus:outline-none focus:border-cobalt-500/50"
+              />
+              <Button
+                size="xs" variant="warning"
+                loading={sendingWarning}
+                onClick={handleSendWarning}
+                className="flex-shrink-0"
+              >
+                Send Warning
+              </Button>
+            </div>
+
             <div className="grid grid-cols-2 gap-1.5">
               <Button size="xs" variant="warning" onClick={() => handleExtend(5)}>+5 min</Button>
               <Button size="xs" variant="warning" onClick={() => handleExtend(10)}>+10 min</Button>
+              <Button
+                size="xs"
+                variant={kioskLocked ? "success" : "secondary"}
+                loading={locking}
+                onClick={handleToggleLock}
+                className="col-span-2"
+              >
+                {kioskLocked ? "🔓 Unlock Kiosk" : "🔒 Lock Kiosk"}
+              </Button>
               <Button size="xs" variant="danger"  onClick={handleForceSubmit} className="col-span-2">
                 Force Submit
               </Button>

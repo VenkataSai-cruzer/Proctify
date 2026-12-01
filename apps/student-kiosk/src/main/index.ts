@@ -29,6 +29,11 @@ import { initAutoUpdater } from "./autoUpdater";
 const isDev = process.env.NODE_ENV === "development";
 const isSmokeTest = process.argv.includes("--smoke-test");
 
+// Single-PC testing: PROCTIFY_HOME_TEST=1 keeps the kiosk windowed and arms a
+// Ctrl+Shift+Q escape hatch, so a teacher trying the kiosk on their own laptop
+// is never trapped in full-screen OS-level lockdown.
+const HOME_TEST = process.env.PROCTIFY_HOME_TEST === "1";
+
 // Install before anything else can throw so early failures still hit main.log
 installGlobalErrorHandlers();
 
@@ -41,6 +46,8 @@ const KIOSK_IPC_CHANNELS = [
   "kiosk:unlock",
   "kiosk:setLockdownMode",
   "kiosk:getEnvironmentCheck",
+  "kiosk:isHomeTest",
+  "kiosk:exit",
 ];
 
 // The Chromium sandbox is only disabled when a headless CI runner cannot
@@ -60,7 +67,9 @@ Menu.setApplicationMenu(null);
 
 let kioskWindow: BrowserWindow | null = null;
 let powerBlockId: number | null = null;
-let currentLockdownMode: LockdownMode = "KIOSK";
+let currentLockdownMode: LockdownMode = HOME_TEST ? "WINDOWED" : "KIOSK";
+// Set once the invigilator PIN has been accepted — gates kiosk:exit.
+let exitUnlocked = false;
 
 // ── Shutdown ordering ─────────────────────────────────────────
 // Release background resources BEFORE the window is destroyed. The window's
@@ -159,7 +168,8 @@ function detectMultiMonitor(): boolean {
 // ── Window creation ───────────────────────────────────────────
 async function createExamWindow(mode: LockdownMode): Promise<void> {
   const primary = screen.getPrimaryDisplay();
-  const isKiosk = mode === "KIOSK" && !isDev;
+  // HOME_TEST always renders windowed, whatever lockdown mode the exam asks for.
+  const isKiosk = mode === "KIOSK" && !isDev && !HOME_TEST;
 
   kioskWindow = new BrowserWindow({
     x: primary.bounds.x,
@@ -248,6 +258,30 @@ async function createExamWindow(mode: LockdownMode): Promise<void> {
   });
 }
 
+/**
+ * Ctrl+Shift+Q escape hatch. In HOME_TEST it quits immediately (nothing to
+ * protect); otherwise it asks the renderer for the invigilator PIN, which then
+ * calls kiosk:unlock followed by kiosk:exit.
+ */
+function armExitShortcut(): void {
+  try {
+    const registered = globalShortcut.register("Ctrl+Shift+Q", () => {
+      if (HOME_TEST) {
+        logger.info("Home test mode — Ctrl+Shift+Q exiting kiosk");
+        app.exit(0);
+        return;
+      }
+      logger.info("Ctrl+Shift+Q pressed — requesting PIN exit");
+      safeSend(kioskWindow, "kiosk:exitPrompt", { homeTest: HOME_TEST });
+    });
+    if (!registered) {
+      logger.warn("Ctrl+Shift+Q exit shortcut could not be registered (in use by another app)");
+    }
+  } catch (err) {
+    logger.warn("Ctrl+Shift+Q exit shortcut failed", { error: (err as Error).message });
+  }
+}
+
 function applyShortcutBlock(mode: LockdownMode): void {
   globalShortcut.unregisterAll();
   if (mode === "WINDOWED" || isDev) return;
@@ -291,10 +325,21 @@ function registerIpc(): void {
   secureHandle("kiosk:unlock", (_event, code: string) => {
     const unlockCode = process.env.KIOSK_UNLOCK_CODE ?? "secureassess-unlock";
     if (code !== unlockCode) return false;
+    exitUnlocked = true;
     globalShortcut.unregisterAll();
     kioskWindow?.setKiosk(false);
     kioskWindow?.setAlwaysOnTop(false);
     kioskWindow?.setClosable(true);
+    armExitShortcut();
+    return true;
+  });
+
+  // Escape hatch used by the Ctrl+Shift+Q PIN dialog in the renderer.
+  secureHandle("kiosk:isHomeTest", () => HOME_TEST);
+  secureHandle("kiosk:exit", () => {
+    if (!HOME_TEST && !exitUnlocked) return false;
+    logger.info("Kiosk exit confirmed — quitting");
+    setTimeout(() => app.exit(0), 50);
     return true;
   });
 
@@ -302,8 +347,9 @@ function registerIpc(): void {
     if (mode === currentLockdownMode) return;
     currentLockdownMode = mode;
     applyShortcutBlock(mode);
+    armExitShortcut();
     if (!kioskWindow) return;
-    if (mode === "KIOSK" && !isDev) {
+    if (mode === "KIOSK" && !isDev && !HOME_TEST) {
       kioskWindow.setKiosk(true);
       kioskWindow.setAlwaysOnTop(true);
       kioskWindow.setSkipTaskbar(true);
@@ -375,8 +421,12 @@ app.whenReady().then(async () => {
 
   powerBlockId = powerSaveBlocker.start("prevent-display-sleep");
   initTelemetry();
+  if (HOME_TEST) {
+    logger.info("PROCTIFY_HOME_TEST=1 — kiosk running in windowed test mode (Ctrl+Shift+Q to exit)");
+  }
   await createExamWindow(currentLockdownMode);
   applyShortcutBlock(currentLockdownMode);
+  armExitShortcut();
   registerIpc();
 
   // Student release channel — status goes to main.log and the renderer.

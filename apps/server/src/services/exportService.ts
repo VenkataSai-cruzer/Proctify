@@ -180,6 +180,134 @@ export async function generateCertificates(examId: string): Promise<string> {
   return zipPath;
 }
 
+export interface IssuedCertificate {
+  verificationHash: string;
+  studentName: string;
+  registerNumber: string;
+  score: number;
+  totalPossible: number;
+  pdfUrl: string;
+  jsonUrl: string;
+}
+
+/**
+ * Deferred certificate issuance, run when an exam is marked COMPLETED.
+ * Writes a signed PDF **and** a signed JSON record per student so results can
+ * be verified offline from the document itself.
+ */
+export async function issueCertificatesForExam(examId: string): Promise<IssuedCertificate[]> {
+  const exam = await prisma.exam.findUnique({ where: { id: examId } });
+  if (!exam) throw new Error(`Exam ${examId} not found`);
+
+  const sessions = await prisma.studentSession.findMany({
+    where: { examId, status: { in: ["SUBMITTED", "DISQUALIFIED"] } },
+    include: { roster: true },
+  });
+  if (sessions.length === 0) return [];
+
+  const totalAggregate = await prisma.mCQQuestion.aggregate({
+    where: { examId },
+    _sum: { points: true },
+  });
+  const maxScore = totalAggregate._sum.points ?? 100;
+
+  const issued: IssuedCertificate[] = [];
+
+  for (const session of sessions) {
+    if (session.status === "DISQUALIFIED") continue;
+
+    const score = session.finalScore ?? session.currentScore;
+    const examDate = session.submittedAt ?? new Date();
+    const percentile = maxScore > 0 ? Math.min(100, Math.round((score / maxScore) * 100)) : 0;
+
+    const verificationHash = crypto
+      .createHash("sha256")
+      .update(`certificate:${session.id}:${score}:${exam.id}:${maxScore}`)
+      .digest("hex");
+
+    const pdfName = `certificate-${verificationHash}.pdf`;
+    const jsonName = `certificate-${verificationHash}.json`;
+
+    try {
+      const pdf = await buildCertificatePDF({
+        studentName: session.roster.fullName,
+        registerNumber: session.roster.registerNumber,
+        year: session.roster.year,
+        examTitle: exam.title,
+        subject: exam.subject,
+        score,
+        totalPossible: maxScore,
+        highestTierReached: session.highestTierReached,
+        examDate: examDate.toLocaleDateString("en-IN"),
+        verificationHash,
+      });
+      fs.writeFileSync(path.join(EXPORTS_DIR, pdfName), pdf);
+    } catch (error) {
+      logger.warn("Certificate PDF could not be written", {
+        sessionId: session.id,
+        error: (error as Error).message,
+      });
+    }
+
+    const payload = {
+      certificate: {
+        studentName: session.roster.fullName,
+        registerNumber: session.roster.registerNumber,
+        year: session.roster.year,
+        examTitle: exam.title,
+        subject: exam.subject,
+        score,
+        totalPossible: maxScore,
+        percentile,
+        highestTierReached: session.highestTierReached,
+        status: "VERIFIED",
+        verificationHash,
+        issuedAt: new Date().toISOString(),
+        examDate: examDate.toISOString(),
+      },
+      signature: signCertificateQr(verificationHash),
+      issuedBy: "Proctify",
+    };
+    fs.writeFileSync(path.join(EXPORTS_DIR, jsonName), JSON.stringify(payload, null, 2));
+
+    await prisma.certificate.upsert({
+      where: { sessionId: session.id },
+      update: { score, totalPossible: maxScore, verificationHash, status: "VERIFIED" },
+      create: {
+        examId,
+        sessionId: session.id,
+        rosterId: session.rosterId,
+        studentName: session.roster.fullName,
+        registerNumber: session.roster.registerNumber,
+        year: session.roster.year,
+        examTitle: exam.title,
+        subject: exam.subject,
+        score,
+        totalPossible: maxScore,
+        percentile,
+        highestTierReached: session.highestTierReached,
+        status: "VERIFIED",
+        verificationHash,
+        issuedAt: new Date(),
+        examDate,
+      },
+    });
+
+    issued.push({
+      verificationHash,
+      studentName: session.roster.fullName,
+      registerNumber: session.roster.registerNumber,
+      score,
+      totalPossible: maxScore,
+      pdfUrl: `/exports/${pdfName}`,
+      jsonUrl: `/exports/${jsonName}`,
+    });
+  }
+
+  logger.info("Certificates issued (PDF + JSON)", { examId, count: issued.length });
+  return issued;
+}
+
 export async function generateMarksheet(examId: string): Promise<{ pdfPath: string; csvPath: string }> {
   const sessions = await prisma.studentSession.findMany({
     where: { examId },

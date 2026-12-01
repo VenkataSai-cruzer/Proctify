@@ -7,11 +7,13 @@
 
 import { useEffect, useState } from "react";
 import { useExamStore } from "../store/examStore";
+import { useAuthStore } from "../store/authStore";
 import { useTeacherSocket } from "../hooks/useTeacherSocket";
+import { api } from "../lib/api";
 import { EVENTS } from "@secureassess/shared";
 import { cn, formatDateTime } from "../lib/utils";
 import { AnimatePresence, motion } from "framer-motion";
-import type { LeaderboardEntry, ViolationEvent } from "@secureassess/shared";
+import type { Exam, LeaderboardEntry, ViolationEvent } from "@secureassess/shared";
 
 function DifficultyTierBadge({ tier }: { tier: string }) {
   const styles = {
@@ -192,22 +194,51 @@ export default function ProjectorPage() {
   const leaderboard = useExamStore((s) => s.leaderboard);
   const violations  = useExamStore((s) => s.violations);
   const activeExam  = useExamStore((s) => s.activeExam);
+  const setActiveExam = useExamStore((s) => s.setActiveExam);
+  const setLeaderboard = useExamStore((s) => s.setLeaderboard);
+  const token = useAuthStore((s) => s.token);
   const [hideScores, setHideScores] = useState(false);
   const [examTitle, setExamTitle]   = useState("");
 
+  const examId = activeExam?.id ?? "";
+
   useEffect(() => {
-    // Load title from local storage if activeExam not set (projector may open separately)
     setExamTitle(activeExam?.title ?? "Examination");
   }, [activeExam]);
 
-  // Poll leaderboard
+  // A projector opened in its own window starts with an empty store — adopt the
+  // current live exam so the HUD is not a permanent empty screen.
   useEffect(() => {
-    if (!socket || !activeExam?.id) return;
-    const poll = () => socket.emit(EVENTS.TEACHER_REQUEST_LEADERBOARD, { examId: activeExam.id }, () => {});
+    if (examId) return;
+    api.get<{ exams: Exam[] }>("/api/exam")
+      .then(({ exams }) => {
+        const live =
+          exams.find((e) => e.status === "ACTIVE") ??
+          exams.find((e) => e.status === "PAUSED") ??
+          exams.find((e) => e.status === "PUBLISHED") ??
+          exams[0];
+        if (live) setActiveExam(live);
+      })
+      .catch(() => undefined);
+  }, [examId, setActiveExam]);
+
+  // Join the exam room so integrity alerts stream in, and re-join when the exam changes.
+  useEffect(() => {
+    if (!socket || !examId || !token) return;
+    socket.emit(EVENTS.AUTH_TEACHER_JOIN, { token, examId }, () => {});
+  }, [socket, examId, token]);
+
+  // Poll leaderboard — use the ack so it works before the projector room is joined.
+  useEffect(() => {
+    if (!socket || !examId) return;
+    const poll = () =>
+      socket.emit(EVENTS.TEACHER_REQUEST_LEADERBOARD, { examId }, (resp: any) => {
+        if (resp?.success && resp.data?.entries) setLeaderboard(resp.data.entries);
+      });
     poll();
     const t = setInterval(poll, 10_000);
     return () => clearInterval(t);
-  }, [socket, activeExam?.id]);
+  }, [socket, examId, setLeaderboard]);
 
   return (
     <div className="fixed inset-0 bg-[#060D1A] text-white flex flex-col overflow-hidden">

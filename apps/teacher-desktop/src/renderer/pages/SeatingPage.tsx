@@ -5,6 +5,9 @@
 
 import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
+import { useTeacherSocket } from "../hooks/useTeacherSocket";
+import { useAuthStore } from "../store/authStore";
+import { EVENTS } from "@secureassess/shared";
 import { AppShell } from "../components/layout/AppShell";
 import { Card, CardHeader } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
@@ -24,6 +27,8 @@ export default function SeatingPage() {
   const [allocations, setAllocations] = useState<Allocation[]>([]);
   const [loading, setLoading]   = useState(true);
   const [shuffling, setShuffling] = useState(false);
+  const { socket } = useTeacherSocket();
+  const token = useAuthStore((s) => s.token);
 
   const load = async () => {
     setLoading(true);
@@ -35,6 +40,16 @@ export default function SeatingPage() {
   };
 
   useEffect(() => { load(); }, [id]);
+
+  // Live seating: join the exam room and reload whenever a shuffle is broadcast
+  // (from this window or another teacher console).
+  useEffect(() => {
+    if (!socket || !id || !token) return;
+    socket.emit(EVENTS.AUTH_TEACHER_JOIN, { token, examId: id }, () => {});
+    const onSeating = () => { void load(); };
+    socket.on(EVENTS.SEATING_UPDATED, onSeating);
+    return () => { socket.off(EVENTS.SEATING_UPDATED, onSeating); };
+  }, [socket, id, token]);
 
   const handleShuffle = async () => {
     setShuffling(true);

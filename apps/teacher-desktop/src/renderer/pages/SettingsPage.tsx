@@ -8,6 +8,7 @@ import { Card, CardHeader } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
 import { Modal } from "../components/ui/Modal";
 import { useAuthStore } from "../store/authStore";
+import { WebTestBadge } from "../components/exam/WebTestBadge";
 import { api } from "../lib/api";
 import { cn } from "../lib/utils";
 import toast from "react-hot-toast";
@@ -18,6 +19,7 @@ export default function SettingsPage() {
   const [checking, setChecking] = useState(false);
   const [healthy, setHealthy]   = useState<boolean | null>(null);
   const [userDataPath, setUserDataPath] = useState("");
+  const [appVersion, setAppVersion] = useState("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [exportingDx, setExportingDx] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<{
@@ -33,6 +35,10 @@ export default function SettingsPage() {
 
   useEffect(() => {
     window.electronAPI?.getUserDataPath().then((p) => setUserDataPath(String(p)));
+    window.electronAPI
+      ?.getVersion()
+      .then((v) => setAppVersion(String(v ?? "")))
+      .catch(() => undefined);
   }, []);
 
   // Live auto-updater status (teacher release channel)
@@ -125,6 +131,23 @@ export default function SettingsPage() {
                  : "Connect to a lab server discovered via mDNS or entered manually."}
               </p>
             </div>
+          </div>
+        </Card>
+
+        {/* Student Web Test Page */}
+        <Card>
+          <CardHeader
+            title="Student Web Test Page"
+            subtitle="Run an exam in a browser on this machine's LAN — no install, no Smart TV app"
+          />
+          <div className="p-4 space-y-3">
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Open this URL on any device on the same network (Smart TV browser, laptop,
+              tablet). It joins the live lobby, receives seat assignments, answers questions,
+              can simulate a violation, submits the exam and shows published scores and
+              certificates.
+            </p>
+            <WebTestBadge />
           </div>
         </Card>
 
@@ -272,8 +295,8 @@ export default function SettingsPage() {
           <CardHeader title="About" />
           <div className="p-4 space-y-2 text-sm">
             {[
-              ["Application", "SecureAssess Teacher Desktop"],
-              ["Version", "1.0.0"],
+              ["Application", "Proctify Teacher"],
+              ["Version", appVersion || "—"],
               ["Build", "Production"],
               ["Platform", navigator.platform],
             ].map(([k, v]) => (

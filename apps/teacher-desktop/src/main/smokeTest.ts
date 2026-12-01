@@ -181,6 +181,7 @@ async function checkEmbeddedServer(deps: SmokeTestDeps): Promise<string> {
     dbPath,
     logDir: path.join(dataDir, "logs"),
     noAutoRestart: true,
+    allowSelfTest: true,
   });
 
   assert(status.ok, `embedded server did not start: ${status.lastError ?? "unknown error"}`);
@@ -199,7 +200,40 @@ async function checkEmbeddedServer(deps: SmokeTestDeps): Promise<string> {
   const header = fs.readFileSync(dbPath, { encoding: "latin1", flag: "r" }).slice(0, 16);
   assert(header.startsWith("SQLite format 3"), "fresh database is not a SQLite file");
 
-  return `${status.url} healthy, ${body.db?.tables} tables created on first boot`;
+  // ── Built-in Student Web Client (GET /test) ────────────────
+  const testPageRes = await fetch(`${status.url}/test`);
+  assert(testPageRes.status === 200, `GET /test returned ${testPageRes.status}`);
+  const testPage = await testPageRes.text();
+  assert(testPage.includes("Proctify"), "GET /test did not return the Proctify student client");
+  assert(
+    testPage.includes("/socket.io/socket.io.js"),
+    "GET /test is not self-contained (missing the bundled Socket.IO client)"
+  );
+  assert(
+    testPage.includes("Simulate Violation") && testPage.includes("student:submitExam"),
+    "GET /test is missing the violation simulator or exam submit flow"
+  );
+
+  // ── PDF generation + deferred grading self test ────────────
+  const selftestRes = await fetch(`${status.url}/api/test/selftest`);
+  const selftest = (await selftestRes.json()) as {
+    ok?: boolean;
+    checks?: Array<{ name: string; ok: boolean; detail: string }>;
+  };
+  const failedChecks = (selftest.checks ?? []).filter((check) => !check.ok);
+  assert(
+    selftest.ok === true && failedChecks.length === 0,
+    `server selftest failed: ${JSON.stringify(failedChecks.length ? failedChecks : selftest)}`
+  );
+
+  const checkSummary = (selftest.checks ?? [])
+    .map((check) => `${check.name}=${check.ok ? "ok" : "FAIL"}`)
+    .join(", ");
+
+  return (
+    `${status.url} healthy, ${body.db?.tables} tables created on first boot, ` +
+    `GET /test served (${testPage.length} bytes), selftest: ${checkSummary}`
+  );
 }
 
 /**

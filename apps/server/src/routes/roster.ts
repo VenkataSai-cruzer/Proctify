@@ -6,9 +6,10 @@ import { Router, type RequestHandler } from "express";
 import multer from "multer";
 import { prisma } from "../utils/prismaClient";
 import { requireTeacher, type AuthedRequest } from "../middleware/auth";
-import { RosterUploadSchema } from "@secureassess/shared";
+import { RosterUploadSchema, EVENTS } from "@secureassess/shared";
 import { parseRosterFile } from "../services/rosterParser";
 import { generateSeatAllocations } from "../services/seatingEngine";
+import { getIO } from "../socket";
 
 export const rosterRouter = Router();
 rosterRouter.use(requireTeacher);
@@ -110,6 +111,21 @@ rosterRouter.post("/:examId/allocate", async (req, res) => {
     where: { examId: req.params.examId },
     include: { roster: true, machine: true },
   });
+
+  // ── Broadcast the new seating map to every connected client ──
+  const io = getIO();
+  if (io) {
+    const examId = req.params.examId;
+    io.of("/").to(`exam:${examId}`).emit(EVENTS.SEATING_UPDATED, {
+      examId,
+      allocationsChanged: result.length,
+    });
+    // Projector HUD re-reads allocations on this event
+    io.of("/projector").to(`projector:${examId}`).emit(EVENTS.SEATING_UPDATED, {
+      examId,
+      allocationsChanged: result.length,
+    });
+  }
 
   res.json({ allocations: result });
 });

@@ -12,6 +12,12 @@ contextBridge.exposeInMainWorld("kioskAPI", {
   setLockdownMode:   (mode: "KIOSK" | "WINDOWED") => ipcRenderer.invoke("kiosk:setLockdownMode", mode),
   unlock:            (code: string) => ipcRenderer.invoke("kiosk:unlock", code),
 
+  // Escape hatch: PROCTIFY_HOME_TEST windowed mode + Ctrl+Shift+Q PIN exit
+  isHomeTest:        () => ipcRenderer.invoke("kiosk:isHomeTest"),
+  requestExit:       () => ipcRenderer.invoke("kiosk:exit"),
+  onExitPrompt:      (cb: (data: { homeTest?: boolean }) => void) =>
+    ipcRenderer.on("kiosk:exitPrompt", (_e, data) => cb(data)),
+
   // Environment security check — VM/RDP/multi-monitor
   getEnvironmentCheck: () => ipcRenderer.invoke("kiosk:getEnvironmentCheck"),
 

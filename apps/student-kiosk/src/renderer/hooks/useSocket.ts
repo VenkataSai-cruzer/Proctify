@@ -143,6 +143,53 @@ function wireEvents(socket: Socket): void {
     // Teacher forgave — just quietly update count on next server sync
   });
 
+  // ── Teacher realtime controls ──────────────────────────
+  socket.on(EVENTS.SESSION_WARNING, ({ sessionId, message, timestamp }) => {
+    if (sessionId !== store().sessionId) return;
+    store().setTeacherMessage({ message, timestamp });
+    // Auto-dismiss the banner after 12s
+    setTimeout(() => {
+      const cur = useStudentStore.getState().teacherMessage;
+      if (cur?.timestamp === timestamp) {
+        useStudentStore.getState().setTeacherMessage(null);
+      }
+    }, 12_000);
+  });
+
+  socket.on(EVENTS.SESSION_KIOSK_LOCK, ({ sessionId, locked }) => {
+    if (sessionId !== store().sessionId) return;
+    store().setKioskLocked(locked);
+  });
+
+  // ── Server heartbeat: authoritative progress + timer ────
+  socket.on(EVENTS.STUDENT_HEARTBEAT_SERVER, (payload: {
+    sessionId: string;
+    currentQuestionIndex: number;
+    answeredCount: number;
+    focusState: boolean;
+    timeLeftSeconds: number;
+    totalQuestions?: number;
+    kioskLocked?: boolean;
+  }) => {
+    if (payload.sessionId !== store().sessionId) return;
+    store().setServerBeat({
+      answeredCount: payload.answeredCount,
+      totalQuestions: payload.totalQuestions ?? 0,
+      timeLeftSeconds: payload.timeLeftSeconds,
+      currentQuestionIndex: payload.currentQuestionIndex,
+    });
+    // Server clock is authoritative — keep the visible timer in sync
+    if (store().phase === "ACTIVE") {
+      store().setTimeRemaining(payload.timeLeftSeconds);
+    }
+  });
+
+  // ── Exam status snapshot ───────────────────────────────
+  socket.on(EVENTS.EXAM_STATUS, ({ status }) => {
+    if (status === "ACTIVE" && store().phase === "WAITING") store().setPhase("ACTIVE");
+    if (status === "PAUSED" && store().phase === "ACTIVE") store().setPhase("PAUSED");
+  });
+
   // ── Connection events ─────────────────────────────────
   socket.on("connect", () => {
     store().setConnected(true);

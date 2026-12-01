@@ -34,7 +34,7 @@ import { registerDiagnosticsIpc } from "./diagnostics";
 import { installGlobalErrorHandlers } from "./crashGuard";
 import { runSmokeTest } from "./smokeTest";
 import { safeSend, safeGetSize } from "./safeSend";
-import { installLifecycleCleanup, registerCleanup } from "./lifecycle";
+import { installLifecycleCleanup, registerCleanup, runCleanups } from "./lifecycle";
 import { attachRendererDiagnostics } from "./rendererDiagnostics";
 import {
   getServerBundlePath,
@@ -354,7 +354,16 @@ app.whenReady().then(async () => {
   // Auto-updater (non-dev only)
   if (!isDev) {
     const serverUrl = (store.get("serverUrl") as string | undefined) ?? "http://127.0.0.1:3000";
-    const disposeUpdater = initAutoUpdater(() => mainWindow, serverUrl);
+    const disposeUpdater = initAutoUpdater(() => mainWindow, serverUrl, {
+      // Quit-and-install must not race the SQLite file: release every
+      // background resource (mDNS, CCTV, updater timers) and stop the embedded
+      // server before the NSIS installer relaunches the app.
+      beforeInstall: async () => {
+        logger.info("Updater: releasing background services before install");
+        await runCleanups();
+        await stopEmbeddedServer();
+      },
+    });
     if (disposeUpdater) registerCleanup("auto-updater", disposeUpdater);
   }
 

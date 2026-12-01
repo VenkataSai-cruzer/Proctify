@@ -79,7 +79,7 @@ authRouter.get("/setup-status", async (_req, res) => {
     pinRequired,         // true  → show PIN field on registration form
     teacherCount,
     labName: process.env.LAB_NAME ?? "SecureAssess Lab",
-    version: "1.0.0",
+    version: process.env.APP_VERSION ?? "1.3.0",
   });
 });
 

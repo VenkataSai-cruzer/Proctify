@@ -37,6 +37,10 @@ export default function ExamPage() {
   const adaptiveState     = useStudentStore((s) => s.adaptiveState);
   const timeRemaining     = useStudentStore((s) => s.timeRemainingSeconds);
   const clientMode        = useStudentStore((s) => s.clientMode);
+  const teacherMessage    = useStudentStore((s) => s.teacherMessage);
+  const kioskLocked       = useStudentStore((s) => s.kioskLocked);
+  const serverBeat        = useStudentStore((s) => s.serverBeat);
+  const clearTeacherMsg   = useStudentStore((s) => s.setTeacherMessage);
 
   const store = useStudentStore.getState;
 
@@ -77,9 +81,13 @@ export default function ExamPage() {
   useEffect(() => {
     if (!sessionId) return;
     const hb = setInterval(() => {
+      const st = useStudentStore.getState();
       socket.emit(EVENTS.STUDENT_HEARTBEAT, {
         sessionId,
         timestamp: new Date().toISOString(),
+        currentQuestionIndex: st.adaptiveState?.questionsAnswered ?? 0,
+        answeredCount: st.adaptiveState?.questionsAnswered ?? 0,
+        focusState: document.hasFocus() && !document.hidden,
       });
     }, HEARTBEAT_INTERVAL);
     return () => clearInterval(hb);
@@ -127,6 +135,7 @@ export default function ExamPage() {
 
   const handleSelectOption = (index: number) => {
     if (phase !== "ACTIVE") return;
+    if (kioskLocked) return;
     store().setSelectedOption(index);
     store().setPendingAnswer({
       questionId: currentQuestion!.question.id,
@@ -137,6 +146,7 @@ export default function ExamPage() {
   const handleSubmitAnswer = useCallback(async () => {
     if (!sessionId || selectedOption === null || !currentQuestion) return;
     if (phase !== "ACTIVE") return;
+    if (kioskLocked) return;
 
     const { question } = currentQuestion;
     const questionId   = question.id;
@@ -270,6 +280,54 @@ export default function ExamPage() {
       <CountdownOverlay />
       <TierUpBadge />
 
+      {/* Teacher warning banner */}
+      <AnimatePresence>
+        {teacherMessage && (
+          <motion.div
+            initial={{ y: -60, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: -60, opacity: 0 }}
+            className="fixed top-0 inset-x-0 z-40 bg-amber-500 text-white px-6 py-3 shadow-lg"
+          >
+            <div className="max-w-2xl mx-auto flex items-start gap-3">
+              <span className="text-lg leading-none">⚠️</span>
+              <p className="flex-1 text-sm font-medium leading-snug">
+                <span className="font-bold">Invigilator message: </span>
+                {teacherMessage.message}
+              </p>
+              <button
+                onClick={() => clearTeacherMsg(null)}
+                className="text-white/70 hover:text-white text-lg leading-none flex-shrink-0"
+                aria-label="Dismiss message"
+              >
+                ×
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Kiosk input lock overlay */}
+      <AnimatePresence>
+        {kioskLocked && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-30 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-6"
+          >
+            <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-8 text-center">
+              <div className="text-4xl mb-3">🔒</div>
+              <p className="text-slate-800 font-semibold text-lg mb-1">Input temporarily locked</p>
+              <p className="text-slate-500 text-sm">
+                Your invigilator has paused answer entry for this station.
+                Your exam timer keeps running — please wait for it to be released.
+              </p>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Header */}
       <ExamHeader />
 
@@ -291,11 +349,21 @@ export default function ExamPage() {
               <div className="flex items-center justify-between px-6 py-3 border-b border-slate-100 bg-slate-50/60">
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-slate-400 font-medium">
-                    Q{(adaptiveState?.questionsAnswered ?? 0) + 1}
-                    {adaptiveState?.totalQuestions
-                      ? ` of ${adaptiveState.totalQuestions}`
+                    Q{(serverBeat?.answeredCount ?? adaptiveState?.questionsAnswered ?? 0) + 1}
+                    {(serverBeat?.totalQuestions || adaptiveState?.totalQuestions)
+                      ? ` of ${serverBeat?.totalQuestions || adaptiveState?.totalQuestions}`
                       : ""}
                   </span>
+                  {(serverBeat?.totalQuestions ?? 0) > 0 && (
+                    <span className="w-16 h-1 rounded-full bg-slate-200 overflow-hidden">
+                      <span
+                        className="block h-full bg-cobalt-500 transition-all duration-500"
+                        style={{
+                          width: `${Math.min(100, Math.round(((serverBeat?.answeredCount ?? 0) / (serverBeat?.totalQuestions ?? 1)) * 100))}%`,
+                        }}
+                      />
+                    </span>
+                  )}
                   {question.topicTag && (
                     <>
                       <span className="text-slate-200">·</span>

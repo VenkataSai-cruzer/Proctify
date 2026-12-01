@@ -6,11 +6,23 @@ import { Server as SocketIOServer } from "socket.io";
 import type { Server as HttpServer } from "http";
 import { SOCKET_NAMESPACES } from "@secureassess/shared";
 import { logger } from "../utils/logger";
-import { registerMainNamespace } from "./namespaces/main";
+import { registerMainNamespace, startRealtimeTicker } from "./namespaces/main";
 import { registerCCTVNamespace } from "./namespaces/cctv";
 import { registerProjectorNamespace } from "./namespaces/projector";
 
 export let io: SocketIOServer;
+
+/** Hold a module-level reference so HTTP routes can broadcast as well. */
+let _sharedIO: SocketIOServer | null = null;
+
+function setSharedIO(instance: SocketIOServer): void {
+  _sharedIO = instance;
+}
+
+/** Get the live Socket.IO server (null before init). */
+export function getIO(): SocketIOServer | null {
+  return _sharedIO;
+}
 
 export function initSocketServer(httpServer: HttpServer): SocketIOServer {
   io = new SocketIOServer(httpServer, {
@@ -36,12 +48,23 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
     maxHttpBufferSize: 10 * 1024 * 1024, // 10 MB (for CCTV frames)
     pingInterval: 10_000,
     pingTimeout: 30_000,
+    // Serve the browser client from this server so GET /test works on a LAN
+    // with no internet access (no CDN dependency).
+    serveClient: true,
+    path: "/socket.io",
   });
 
   // Register namespaces
-  registerMainNamespace(io.of(SOCKET_NAMESPACES.MAIN));
+  const mainNsp = io.of(SOCKET_NAMESPACES.MAIN);
+  registerMainNamespace(mainNsp);
   registerCCTVNamespace(io.of(SOCKET_NAMESPACES.CCTV));
   registerProjectorNamespace(io.of(SOCKET_NAMESPACES.PROJECTOR));
+
+  // Kick off the 4s realtime ticker that keeps teacher dashboards live
+  startRealtimeTicker(mainNsp);
+
+  // Expose the io instance for HTTP routes that need to broadcast
+  setSharedIO(io);
 
   logger.info("Socket.IO server initialized");
   logger.info(`  Namespace: ${SOCKET_NAMESPACES.MAIN}       (teacher + student)`);

@@ -1,119 +1,187 @@
 // ============================================================
-// SecureAssess Teacher Desktop — MCQ Generator Page
-// PDF upload → AI generation (online/offline) → review/edit
+// Proctify Teacher — MCQ Generator Page
+// PDF upload → extraction → generation (AI or offline rules) → exam bank
+// ============================================================
+// Generation is a single REST round trip (POST /api/mcq/:id/generate-from-pdf)
+// so it works identically in dev and inside the packaged .exe: the server
+// extracts the text, generates the questions, saves them and reports the
+// source it used (AI / local model / offline rules).
 // ============================================================
 
-import { useState, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { AppShell } from "../components/layout/AppShell";
 import { Card, CardHeader } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
 import { Badge } from "../components/ui/Badge";
 import { useExamStore } from "../store/examStore";
-import { useTeacherSocket } from "../hooks/useTeacherSocket";
 import { api } from "../lib/api";
 import { cn, difficultyBg } from "../lib/utils";
-import { EVENTS } from "@secureassess/shared";
 import toast from "react-hot-toast";
 import type { MCQQuestion } from "@secureassess/shared";
 
 type Mode = "online" | "offline";
 type Provider = "openai" | "groq" | "gemini";
 
+interface ExtractionResult {
+  text: string;
+  pages: number;
+  wordCount: number;
+  method: string;
+}
+
+interface GenerationResponse {
+  imported: number;
+  totalQuestions: number;
+  source: "ai" | "ollama" | "rules";
+  note?: string;
+  pages: number;
+  wordCount: number;
+  extractionMethod: string;
+  questions: Array<Omit<MCQQuestion, "id" | "examId" | "points" | "orderIndex">>;
+}
+
+const pointsFor = (difficulty: MCQQuestion["difficulty"]): number =>
+  difficulty === "EASY" ? 10 : difficulty === "MEDIUM" ? 20 : 30;
+
+const sourceLabel = (source: GenerationResponse["source"]): string =>
+  source === "ai" ? "AI provider" : source === "ollama" ? "local Ollama model" : "offline rule-based extraction";
+
 export default function MCQGeneratorPage() {
   const { id = "" } = useParams();
-  const { socket } = useTeacherSocket();
-  const genProgress = useExamStore((s) => s.mcqGenProgress);
   const generatedQs = useExamStore((s) => s.generatedQuestions);
-  const clearQs     = useExamStore((s) => s.clearGeneratedQuestions);
+  const genProgress = useExamStore((s) => s.mcqGenProgress);
+  const setProgress = useExamStore((s) => s.setMcqGenProgress);
+  const setGeneratedQuestions = useExamStore((s) => s.setGeneratedQuestions);
+  const clearQs = useExamStore((s) => s.clearGeneratedQuestions);
 
   // Existing questions
   const [existingQs, setExistingQs] = useState<MCQQuestion[]>([]);
   const [loadedExisting, setLoadedExisting] = useState(false);
 
   // PDF
-  const [pdfText, setPdfText]       = useState("");
+  const [pdfFile, setPdfFile] = useState<File | null>(null);
+  const [pdfText, setPdfText] = useState("");
+  const [extraction, setExtraction] = useState<ExtractionResult | null>(null);
+  const [pdfError, setPdfError] = useState("");
   const [extracting, setExtracting] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   // Gen config
-  const [mode, setMode]             = useState<Mode>("offline");
-  const [provider, setProvider]     = useState<Provider>("groq");
-  const [apiKey, setApiKey]         = useState("");
+  const [mode, setMode] = useState<Mode>("offline");
+  const [provider, setProvider] = useState<Provider>("groq");
+  const [apiKey, setApiKey] = useState("");
   const [offlineModel, setOfflineModel] = useState("qwen3:8b");
-  const [targetCount, setTargetCount]   = useState(30);
-  const [dist, setDist]             = useState({ easy: 40, medium: 40, hard: 20 });
+  const [targetCount, setTargetCount] = useState(30);
+  const [dist, setDist] = useState({ easy: 40, medium: 40, hard: 20 });
   const [generating, setGenerating] = useState(false);
-  const [importing, setImporting]   = useState(false);
+  const [lastSource, setLastSource] = useState<GenerationResponse["source"] | null>(null);
+  const [lastNote, setLastNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPdfFile(null);
+    setPdfText("");
+    setExtraction(null);
+    setPdfError("");
+    clearQs();
+  }, [id, clearQs]);
+
+  const loadExisting = async () => {
+    try {
+      const { questions } = await api.get<{ questions: MCQQuestion[] }>(`/api/mcq/${id}`);
+      setExistingQs(questions);
+      setLoadedExisting(true);
+    } catch (err) {
+      toast.error((err as Error).message ?? "Failed to load questions");
+    }
+  };
 
   const handlePdfUpload = async (file: File) => {
     if (!file) return;
+    setPdfFile(file);
+    setPdfText("");
+    setExtraction(null);
+    setPdfError("");
     setExtracting(true);
+
     try {
       const form = new FormData();
       form.append("pdf", file);
-      const result = await api.upload<{ text: string; pages: number; wordCount: number }>(
-        `/api/mcq/${id}/extract-pdf`, form
-      );
+      const result = await api.upload<ExtractionResult>(`/api/mcq/${id}/extract-pdf`, form);
       setPdfText(result.text);
-      toast.success(`Extracted ${result.wordCount.toLocaleString()} words from ${result.pages} pages`);
-    } catch (err: any) {
-      toast.error(err.message ?? "PDF extraction failed");
+      setExtraction(result);
+      toast.success(
+        `Extracted ${result.wordCount.toLocaleString()} words from ${result.pages} page(s)`
+      );
+    } catch (err) {
+      const message = (err as Error).message ?? "PDF extraction failed";
+      setPdfError(message);
+      toast.error(message, { duration: 7000 });
     } finally {
       setExtracting(false);
     }
   };
 
-  const handleGenerate = () => {
-    if (!pdfText) { toast.error("Extract text from a PDF first"); return; }
-    if (!socket) { toast.error("Not connected to server"); return; }
-    if (mode === "online" && !apiKey) { toast.error("API key required for online mode"); return; }
-    if (dist.easy + dist.medium + dist.hard !== 100) { toast.error("Difficulty distribution must sum to 100%"); return; }
+  const handleGenerate = async () => {
+    if (!pdfFile) { toast.error("Choose a PDF first"); return; }
+    if (dist.easy + dist.medium + dist.hard !== 100) {
+      toast.error("Difficulty distribution must sum to 100%");
+      return;
+    }
 
     setGenerating(true);
+    setLastSource(null);
+    setLastNote(null);
     clearQs();
+    setProgress({ examId: id, stage: "GENERATING", generated: 0, target: targetCount });
 
-    socket.emit(EVENTS.MCQ_GENERATE, {
-      examId: id, pdfText, targetCount, mode,
-      onlineProvider: mode === "online" ? provider : undefined,
-      apiKey: mode === "online" ? apiKey : undefined,
-      offlineModel: mode === "offline" ? offlineModel : undefined,
-      difficultyDistribution: dist,
-    }, (resp: any) => {
-      if (!resp.success) {
-        setGenerating(false);
-        toast.error(resp.error ?? "Generation failed");
-      }
-      // Progress/completion handled via socket events in useTeacherSocket
-    });
-  };
+    const form = new FormData();
+    form.append("pdf", pdfFile);
+    form.append("targetCount", String(targetCount));
+    form.append("distribution", JSON.stringify(dist));
+    form.append("mode", mode);
+    if (mode === "online") {
+      form.append("provider", provider);
+      if (apiKey.trim()) form.append("apiKey", apiKey.trim());
+    } else {
+      form.append("offlineModel", offlineModel);
+    }
 
-  // Auto-stop generating when complete
-  if (genProgress?.stage === "COMPLETE" || genProgress?.stage === "ERROR") {
-    setGenerating(false);
-  }
-
-  const handleImportAll = async () => {
-    if (generatedQs.length === 0) return;
-    setImporting(true);
     try {
-      const { imported, totalQuestions } = await api.post<{ imported: number; totalQuestions: number }>(
-        `/api/mcq/${id}/bulk-import`, { questions: generatedQs }
+      const result = await api.upload<GenerationResponse>(
+        `/api/mcq/${id}/generate-from-pdf`,
+        form
       );
-      toast.success(`Imported ${imported} questions (total: ${totalQuestions})`);
-      clearQs();
-      loadExisting();
-    } catch (err: any) {
-      toast.error(err.message ?? "Import failed");
-    } finally {
-      setImporting(false); }
-  };
 
-  const loadExisting = async () => {
-    setLoadedExisting(false);
-    const { questions } = await api.get<{ questions: MCQQuestion[] }>(`/api/mcq/${id}`);
-    setExistingQs(questions);
-    setLoadedExisting(true);
+      const mapped: MCQQuestion[] = result.questions.map((question, index) => ({
+        ...question,
+        id: `generated-${index}`,
+        examId: id,
+        points: pointsFor(question.difficulty),
+        orderIndex: index,
+      }));
+
+      setGeneratedQuestions(mapped);
+      setLastSource(result.source);
+      setLastNote(result.note ?? null);
+      setProgress({
+        examId: id,
+        stage: "COMPLETE",
+        generated: result.imported,
+        target: targetCount,
+      });
+
+      toast.success(
+        `Generated ${result.imported} questions (${sourceLabel(result.source)}) — saved to the exam bank`
+      );
+      await loadExisting();
+    } catch (err) {
+      const message = (err as Error).message ?? "Generation failed";
+      setProgress({ examId: id, stage: "ERROR", generated: 0, target: targetCount, error: message });
+      toast.error(message, { duration: 8000 });
+    } finally {
+      setGenerating(false);
+    }
   };
 
   const handleDeleteQuestion = async (qId: string) => {
@@ -123,7 +191,7 @@ export default function MCQGeneratorPage() {
   };
 
   return (
-    <AppShell title="MCQ Generator" subtitle="AI-powered question generation from PDF">
+    <AppShell title="MCQ Generator" subtitle="PDF → structured questions (AI or offline rules)">
       <div className="p-5 grid grid-cols-5 gap-5 h-[calc(100vh-7rem)] overflow-hidden">
 
         {/* Left panel: config */}
@@ -136,12 +204,25 @@ export default function MCQGeneratorPage() {
                 onClick={() => fileRef.current?.click()}
                 className="border-2 border-dashed border-[#374151] rounded-xl p-6 text-center cursor-pointer hover:border-cobalt-500/50 transition-colors"
               >
-                <p className="text-sm text-slate-400">Drop PDF here or click to browse</p>
-                <p className="text-xs text-slate-600 mt-1">Max 50 MB</p>
+                <p className="text-sm text-slate-400">
+                  {pdfFile ? pdfFile.name : "Drop PDF here or click to browse"}
+                </p>
+                <p className="text-xs text-slate-600 mt-1">Max 50 MB · text-based PDF</p>
               </div>
               <input ref={fileRef} type="file" accept=".pdf" className="hidden"
                 onChange={(e) => e.target.files?.[0] && handlePdfUpload(e.target.files[0])} />
               {extracting && <p className="text-xs text-cobalt-400 animate-pulse">Extracting text…</p>}
+              {pdfError && (
+                <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-2.5">
+                  <p className="text-[11px] text-red-300 leading-relaxed">{pdfError}</p>
+                </div>
+              )}
+              {extraction && (
+                <p className="text-[10px] text-emerald-400">
+                  {extraction.wordCount.toLocaleString()} words · {extraction.pages} page(s) ·{" "}
+                  {extraction.method === "pdf-parse" ? "pdf-parse" : "built-in extractor"}
+                </p>
+              )}
               {pdfText && (
                 <div className="bg-[#0B1120] rounded-lg p-2.5 max-h-28 overflow-y-auto">
                   <p className="text-[10px] text-slate-500 font-mono leading-relaxed">
@@ -154,15 +235,14 @@ export default function MCQGeneratorPage() {
 
           {/* Mode & Config */}
           <Card>
-            <CardHeader title="2. AI Mode" />
+            <CardHeader title="2. Generation Mode" />
             <div className="p-4 space-y-4">
-              {/* Mode toggle */}
               <div className="flex gap-2">
                 {(["online", "offline"] as Mode[]).map((m) => (
                   <button key={m} onClick={() => setMode(m)}
                     className={cn("flex-1 py-2 rounded-lg text-xs font-semibold capitalize transition-all",
                       mode === m ? "bg-cobalt-500 text-white" : "bg-[#1F2937] text-slate-400 hover:text-white")}>
-                    {m === "online" ? "☁ Online LLM" : "⚡ Offline (Ollama)"}
+                    {m === "online" ? "☁ Online LLM" : "⚡ Offline (Ollama / rules)"}
                   </button>
                 ))}
               </div>
@@ -182,27 +262,28 @@ export default function MCQGeneratorPage() {
                     <label className="text-xs text-slate-400 mb-1 block">API Key</label>
                     <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)}
                       className="w-full bg-[#0B1120] border border-[#374151] text-sm text-white rounded-lg px-3 py-2 font-mono focus:outline-none focus:ring-1 focus:ring-cobalt-500"
-                      placeholder="sk-…" />
+                      placeholder="sk-… (optional — env keys are used if empty)" />
                   </div>
                 </div>
               ) : (
                 <div>
-                  <label className="text-xs text-slate-400 mb-1 block">Model</label>
+                  <label className="text-xs text-slate-400 mb-1 block">Local model (optional)</label>
                   <input value={offlineModel} onChange={(e) => setOfflineModel(e.target.value)}
                     className="w-full bg-[#0B1120] border border-[#374151] text-sm text-white rounded-lg px-3 py-2 font-mono focus:outline-none focus:ring-1 focus:ring-cobalt-500"
                     placeholder="qwen3:8b" />
-                  <p className="text-[10px] text-slate-600 mt-1">Ollama must be running on localhost:11434</p>
+                  <p className="text-[10px] text-slate-600 mt-1">
+                    If Ollama is not running, questions are extracted deterministically from the
+                    PDF text — no internet or model required.
+                  </p>
                 </div>
               )}
 
-              {/* Count */}
               <div>
                 <label className="text-xs text-slate-400 mb-1 block">Target Count: {targetCount}</label>
                 <input type="range" min={5} max={100} value={targetCount} onChange={(e) => setTargetCount(Number(e.target.value))}
                   className="w-full accent-cobalt-500" />
               </div>
 
-              {/* Difficulty distribution */}
               <div className="space-y-1.5">
                 <label className="text-xs text-slate-400 block">Difficulty Distribution</label>
                 {(["easy", "medium", "hard"] as const).map((d) => (
@@ -219,11 +300,10 @@ export default function MCQGeneratorPage() {
                 </p>
               </div>
 
-              <Button className="w-full" onClick={handleGenerate} loading={generating} disabled={!pdfText}>
-                {generating ? "Generating…" : "Generate Questions"}
+              <Button className="w-full" onClick={handleGenerate} loading={generating} disabled={!pdfFile}>
+                {generating ? "Generating…" : "Generate & Save Questions"}
               </Button>
 
-              {/* Progress */}
               {genProgress && generating && (
                 <div className="bg-[#0B1120] rounded-lg p-3 space-y-1.5">
                   <div className="flex justify-between text-xs">
@@ -232,10 +312,18 @@ export default function MCQGeneratorPage() {
                   </div>
                   <div className="h-1.5 bg-[#1F2937] rounded-full overflow-hidden">
                     <div className="h-full bg-cobalt-500 rounded-full transition-all duration-500"
-                      style={{ width: `${(genProgress.generated / genProgress.target) * 100}%` }} />
+                      style={{ width: `${Math.min(100, (genProgress.generated / Math.max(1, genProgress.target)) * 100)}%` }} />
                   </div>
-                  {genProgress.currentTopic && <p className="text-[10px] text-slate-500 italic">{genProgress.currentTopic}</p>}
                   {genProgress.error && <p className="text-[10px] text-red-400">{genProgress.error}</p>}
+                </div>
+              )}
+
+              {lastSource && !generating && (
+                <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-lg p-2.5 space-y-1">
+                  <p className="text-[11px] text-emerald-300">
+                    Source: {sourceLabel(lastSource)} · saved to the exam bank
+                  </p>
+                  {lastNote && <p className="text-[10px] text-slate-400 leading-relaxed">{lastNote}</p>}
                 </div>
               )}
             </div>
@@ -244,21 +332,15 @@ export default function MCQGeneratorPage() {
 
         {/* Right panel: generated + existing questions */}
         <div className="col-span-3 flex flex-col gap-4 overflow-y-auto">
-          {/* Generated questions */}
           {generatedQs.length > 0 && (
             <Card>
               <CardHeader
-                title={`Generated Questions (${generatedQs.length})`}
-                subtitle="Review before importing"
-                actions={
-                  <Button size="xs" onClick={handleImportAll} loading={importing}>
-                    Import All →
-                  </Button>
-                }
+                title={`Newly Generated (${generatedQs.length})`}
+                subtitle={lastSource ? sourceLabel(lastSource) : ""}
               />
               <div className="max-h-72 overflow-y-auto divide-y divide-[#1F2937]">
                 {generatedQs.map((q, i) => (
-                  <div key={i} className="px-4 py-3">
+                  <div key={`gen-${i}`} className="px-4 py-3">
                     <div className="flex items-start justify-between gap-2">
                       <p className="text-sm text-white leading-snug flex-1">{q.questionText}</p>
                       <Badge className={cn("text-[9px] flex-shrink-0", difficultyBg(q.difficulty))}>
@@ -282,11 +364,10 @@ export default function MCQGeneratorPage() {
             </Card>
           )}
 
-          {/* Existing questions */}
           <Card>
             <CardHeader
               title="Exam Questions"
-              subtitle={loadedExisting ? `${existingQs.length} questions` : ""}
+              subtitle={loadedExisting ? `${existingQs.length} questions in the bank` : ""}
               actions={
                 <Button size="xs" variant="secondary" onClick={loadExisting}>Refresh</Button>
               }

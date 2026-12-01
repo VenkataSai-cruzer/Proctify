@@ -79,6 +79,21 @@ export interface ServerToClientEvents {
     lockdownMode: LockdownMode;
   }) => void;
 
+  /** Exam status snapshot (compact, for lightweight status pills) */
+  "exam:status": (payload: {
+    examId: string;
+    status: Exam["status"];
+    timestamp: string;
+  }) => void;
+
+  /** Lobby updated — students have joined/left, emit to teachers */
+  "lobby:updated": (payload: {
+    examId: string;
+    activeCount: number;
+    totalCount: number;
+    connectedStudentCount: number;
+  }) => void;
+
   /** Countdown before exam start (broadcasts every second for 10s) */
   "exam:countdown": (payload: {
     examId: string;
@@ -111,6 +126,17 @@ export interface ServerToClientEvents {
   "exam:timeWarning": (payload: {
     examId: string;
     minutesRemaining: number;
+  }) => void;
+
+  // ── Student Heartbeat (server → client) ─────────────────────────────
+
+  /** Heartbeat broadcast so kiosks can render server-authoritative progress */
+  "student:heartbeat": (payload: {
+    sessionId: string;
+    currentQuestionIndex: number;
+    answeredCount: number;
+    focusState: boolean;
+    timeLeftSeconds: number;
   }) => void;
 
   // ── Student Session ───────────────────────────────────────
@@ -164,6 +190,20 @@ export interface ServerToClientEvents {
     message: string;
   }) => void;
 
+  /** Teacher pushed a warning banner onto one student's kiosk */
+  "session:warning": (payload: {
+    sessionId: string;
+    message: string;
+    timestamp: string;
+  }) => void;
+
+  /** Teacher locked or unlocked one student's kiosk input */
+  "session:kioskLock": (payload: {
+    sessionId: string;
+    locked: boolean;
+    reason?: string;
+  }) => void;
+
   // ── Anti-Cheat / Violations ───────────────────────────────
 
   /** Violation recorded (echoed back to student — warning UI) */
@@ -182,6 +222,25 @@ export interface ServerToClientEvents {
     violationId: string;
     sessionId: string;
     restoredScore?: number;
+    timestamp: string;
+  }) => void;
+
+  // ── Seating ─────────────────────────────────────────────
+
+  /** Seating allocations were shuffled/regenerated */
+  "seating:updated": (payload: {
+    examId: string;
+    allocationsChanged: number;
+  }) => void;
+
+  // ── Proctor Alerts ───────────────────────────────────────
+
+  /** Proctor alert raised for one student session */
+  "proctor:alert": (payload: {
+    examId: string;
+    sessionId: string;
+    alertType: "TAB_SWITCH" | "FULLSCREEN_EXIT" | "VM_DETECTED" | "MONITOR_CHANGE" | "CCTV_ALERT";
+    message: string;
     timestamp: string;
   }) => void;
 
@@ -244,6 +303,15 @@ export interface ServerToClientEvents {
     connected: boolean;
     cameraSource: string;
     fps: number;
+    timestamp: string;
+  }) => void;
+
+  /** CCTV detection alert surfaced to the teacher console */
+  "cctv:alert": (payload: {
+    systemNo: string;
+    violationType: ViolationEvent["violationType"];
+    confidence: number;
+    message: string;
     timestamp: string;
   }) => void;
 
@@ -414,6 +482,20 @@ export interface ClientToServerEvents {
     reason?: string;
   }, callback: SocketCallback<void>) => void;
 
+  /** Push a warning banner to one student's kiosk */
+  "teacher:sendWarning": (payload: {
+    examId: string;
+    sessionId: string;
+    message: string;
+  }, callback: SocketCallback<void>) => void;
+
+  /** Lock or unlock one student's kiosk input */
+  "teacher:lockKiosk": (payload: {
+    examId: string;
+    sessionId: string;
+    locked: boolean;
+  }, callback: SocketCallback<void>) => void;
+
   /** Request full dashboard grid snapshot */
   "teacher:requestGrid": (payload: {
     examId: string;
@@ -570,6 +652,14 @@ export const EVENTS = {
   EXPORT_CERTIFICATES_READY: "export:certificatesReady",
   EXPORT_REPORT_READY: "export:reportReady",
   DISCOVERY_SERVER_FOUND: "discovery:serverFound",
+  LOBBY_UPDATED: "lobby:updated",
+  STUDENT_HEARTBEAT_SERVER: "student:heartbeat",
+  SEATING_UPDATED: "seating:updated",
+  PROCTOR_ALERT: "proctor:alert",
+  CCTV_ALERT: "cctv:alert",
+  EXAM_STATUS: "exam:status",
+  SESSION_WARNING: "session:warning",
+  SESSION_KIOSK_LOCK: "session:kioskLock",
 
   // Client → Server
   AUTH_TEACHER_JOIN: "auth:teacherJoin",
@@ -594,5 +684,7 @@ export const EVENTS = {
   TEACHER_GENERATE_REPORT: "teacher:generateReport",
   CCTV_SAVE_CALIBRATION: "cctv:saveCalibration",
   CCTV_TOGGLE_LIVE_FEED: "cctv:toggleLiveFeed",
+  TEACHER_SEND_WARNING: "teacher:sendWarning",
+  TEACHER_LOCK_KIOSK: "teacher:lockKiosk",
   MCQ_GENERATE: "mcq:generate",
 } as const;

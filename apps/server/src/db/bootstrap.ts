@@ -249,12 +249,39 @@ export const EXPECTED_TABLES = [
 let ready = false;
 
 /**
+ * WAL mode lets the teacher dashboard read while students write answers, and
+ * busy_timeout keeps a live backup snapshot from surfacing SQLITE_BUSY.
+ */
+async function applyPragmas(): Promise<void> {
+  try {
+    // Every PRAGMA returns a row, so they must go through $queryRawUnsafe —
+    // $executeRawUnsafe rejects "execute returned results" on SQLite.
+    const rows = await prisma.$queryRawUnsafe<Array<{ journal_mode: string }>>(
+      "PRAGMA journal_mode=WAL"
+    );
+    await prisma.$queryRawUnsafe("PRAGMA busy_timeout=5000");
+    await prisma.$queryRawUnsafe("PRAGMA synchronous=NORMAL");
+    await prisma.$queryRawUnsafe("PRAGMA foreign_keys=ON");
+    logger.info("SQLite pragmas applied", {
+      journalMode: rows[0]?.journal_mode ?? "unknown",
+      busyTimeoutMs: 5000,
+    });
+  } catch (err) {
+    logger.warn("Could not apply SQLite pragmas", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
  * Create any missing tables. Safe to call on every boot.
  * Throws if the database cannot be initialised — the caller must fail loudly
  * rather than serve a half-broken API.
  */
 export async function ensureSchema(): Promise<void> {
   if (ready) return;
+
+  await applyPragmas();
 
   for (const statement of DDL) {
     await prisma.$executeRawUnsafe(statement);

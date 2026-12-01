@@ -17,9 +17,17 @@ interface Props {
 
 export function SessionCard({ session, onClick }: Props) {
   const selectedId = useExamStore((s) => s.selectedSessionId);
+  const beat       = useExamStore((s) => s.beats[session.id]);
   const isSelected = selectedId === session.id;
 
   const isAlert = session.status === "FLAGGED" || session.status === "DISQUALIFIED" || session.violationCount > 0;
+
+  // Live progress (falls back to nothing when no heartbeat yet)
+  const answered = beat?.answeredCount ?? 0;
+  const total    = beat?.totalQuestions ?? 0;
+  const pct      = total > 0 ? Math.min(100, Math.round((answered / total) * 100)) : 0;
+  const focusLost = beat ? !beat.focusState : false;
+  const stale     = beat ? Date.now() - beat.receivedAt > 20_000 : false;
 
   return (
     <motion.div
@@ -94,6 +102,35 @@ export function SessionCard({ session, onClick }: Props) {
             ))}
           </div>
         )}
+      </div>
+
+      {/* Live progress bar (socket heartbeat) */}
+      <div className="mt-2 space-y-1">
+        <div className="h-1 rounded-full bg-[#1F2937] overflow-hidden">
+          <div
+            className={cn(
+              "h-full rounded-full transition-all duration-500",
+              stale ? "bg-slate-600" : "bg-cobalt-500"
+            )}
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+        <div className="flex items-center justify-between text-[9px] tabular-nums">
+          <span className={stale ? "text-slate-600" : "text-slate-500"}>
+            {total > 0 ? `${answered}/${total} answered` : "waiting…"}
+          </span>
+          <div className="flex items-center gap-1.5">
+            {beat?.kioskLocked && (
+              <span className="text-amber-400">🔒 locked</span>
+            )}
+            {focusLost && (
+              <span className="text-red-400 font-semibold">👁 unfocused</span>
+            )}
+            {!beat && session.status === "ACTIVE" && (
+              <span className="text-slate-600">no signal</span>
+            )}
+          </div>
+        </div>
       </div>
     </motion.div>
   );

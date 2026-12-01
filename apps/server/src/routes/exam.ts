@@ -98,6 +98,26 @@ examRouter.patch("/:id/status", async (req, res) => {
     where: { id: req.params.id },
     data: { status },
   });
+
+  // Publishing results triggers the deferred pipeline: reconcile every
+  // submitted session server-side, then issue signed PDF + JSON certificates.
+  if (status === "COMPLETED") {
+    try {
+      const { reconcileExam } = await import("../services/gradingService");
+      const { issueCertificatesForExam } = await import("../services/exportService");
+      const results = await reconcileExam(req.params.id);
+      const certificates = await issueCertificatesForExam(req.params.id);
+      res.json({ exam: updated, reconciled: results.length, certificates: certificates.length });
+      return;
+    } catch (err) {
+      res.status(500).json({
+        exam: updated,
+        error: `Exam completed but grading failed: ${(err as Error).message}`,
+      });
+      return;
+    }
+  }
+
   res.json({ exam: updated });
 });
 

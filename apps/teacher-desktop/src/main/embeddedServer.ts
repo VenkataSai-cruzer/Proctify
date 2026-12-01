@@ -58,6 +58,8 @@ export interface StartOptions {
   waitMs?: number;
   /** Do not restart the child if it exits (smoke test). */
   noAutoRestart?: boolean;
+  /** Expose GET /api/test/selftest (packaged smoke test only). */
+  allowSelfTest?: boolean;
 }
 
 let child: ChildProcess | null = null;
@@ -249,6 +251,7 @@ function spawnServer(opts: StartOptions, targetPort: number, reason: string): vo
     LAB_NAME: "Proctify Lab",
     APP_VERSION: app.getVersion(),
   };
+  if (opts.allowSelfTest) env["PROCTIFY_SELFTEST"] = "1";
   // Never let the child re-enter smoke-test mode or debug flags.
   delete env["ELECTRON_ENABLE_LOGGING"];
 

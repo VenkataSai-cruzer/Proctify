@@ -10,6 +10,7 @@ import { AppShell } from "../components/layout/AppShell";
 import { Button } from "../components/ui/Button";
 import { Badge } from "../components/ui/Badge";
 import { useExamStore } from "../store/examStore";
+import { useAuthStore } from "../store/authStore";
 import { useTeacherSocket } from "../hooks/useTeacherSocket";
 import { EVENTS } from "@secureassess/shared";
 import { SaexamPanel } from "../components/exam/SaexamPanel";
@@ -34,6 +35,14 @@ export default function ExamBuilderPage() {
   const activeExam   = useExamStore((s) => s.activeExam);
   const setActiveExam = useExamStore((s) => s.setActiveExam);
   const exams        = useExamStore((s) => s.exams);
+  const token        = useAuthStore((s) => s.token);
+
+  // Join this exam's room so every tab (Seating / CCTV / Live / Forensic) keeps
+  // receiving exam-room events for as long as the exam console is mounted.
+  useEffect(() => {
+    if (!socket || !id || !token) return;
+    socket.emit(EVENTS.AUTH_TEACHER_JOIN, { token, examId: id }, () => {});
+  }, [socket, id, token]);
 
   // Load exam if not already in store
   useEffect(() => {

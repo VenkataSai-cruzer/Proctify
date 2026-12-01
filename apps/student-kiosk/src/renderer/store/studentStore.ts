@@ -75,6 +75,16 @@ interface StudentState {
   pendingAnswerSeq: number;           // monotonic seq for anti-replay
   currentQuestionStartedAt: number | null; // ms timestamp when question was displayed
 
+  // ── Teacher realtime controls ─────────────────────────
+  kioskLocked: boolean;
+  teacherMessage: { message: string; timestamp: string } | null;
+  serverBeat: {
+    answeredCount: number;
+    totalQuestions: number;
+    timeLeftSeconds: number;
+    currentQuestionIndex: number;
+  } | null;
+
   // ── UI helpers ────────────────────────────────────────
   submitted: boolean;
   disqualified: boolean;
@@ -127,6 +137,9 @@ interface StudentState {
   setPauseReason: (reason: string) => void;
   setSeatMismatch: (systemNo: string | null) => void;
   setLoginError: (error: string | null) => void;
+  setKioskLocked: (locked: boolean) => void;
+  setTeacherMessage: (msg: { message: string; timestamp: string } | null) => void;
+  setServerBeat: (beat: StudentState["serverBeat"]) => void;
   reset: () => void;
 }
 
@@ -138,6 +151,7 @@ const DEFAULT_STATE: Omit<StudentState,
   | "setPendingAnswer" | "setSubmitted" | "setDisqualified"
   | "setPauseReason" | "setSeatMismatch" | "setLoginError" | "reset"
   | "setSessionSecret" | "setPendingAnswerSeq" | "setCurrentQuestionStartedAt"
+  | "setKioskLocked" | "setTeacherMessage" | "setServerBeat"
 > = {
   serverUrl: "http://secureassess-lab.local:3000",
   hardwareToken: "",
@@ -174,6 +188,9 @@ const DEFAULT_STATE: Omit<StudentState,
   pauseReason: "",
   seatMismatchSystemNo: null,
   loginError: null,
+  kioskLocked: false,
+  teacherMessage: null,
+  serverBeat: null,
 };
 
 export const useStudentStore = create<StudentState>((set, get) => ({
@@ -253,6 +270,12 @@ export const useStudentStore = create<StudentState>((set, get) => ({
   setSeatMismatch: (seatMismatchSystemNo) => set({ seatMismatchSystemNo }),
 
   setLoginError: (loginError) => set({ loginError }),
+
+  setKioskLocked: (kioskLocked) => set({ kioskLocked }),
+
+  setTeacherMessage: (teacherMessage) => set({ teacherMessage }),
+
+  setServerBeat: (serverBeat) => set({ serverBeat }),
 
   reset: () => set({ ...DEFAULT_STATE, phase: "LOBBY" }),
 }));

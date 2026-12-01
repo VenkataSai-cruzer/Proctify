@@ -6,7 +6,7 @@ import { NavLink, useNavigate } from "react-router-dom";
 import { useAuthStore } from "../../store/authStore";
 import { useExamStore } from "../../store/examStore";
 import { cn } from "../../lib/utils";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { UpdaterBanner } from "../ui/UpdaterBanner";
 
 interface Props {
@@ -21,6 +21,31 @@ const NAV_ITEMS = [
   { to: "/machines", icon: "🖥", label: "Lab Machines" },
   { to: "/settings", icon: "⚙", label: "Settings" },
 ];
+
+/** Live version badge — read from the Electron main process, never hardcoded. */
+function VersionBadge() {
+  const [version, setVersion] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    window.electronAPI
+      ?.getVersion()
+      .then((value) => {
+        if (!cancelled) setVersion(String(value ?? ""));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (!version) return null;
+  return (
+    <span className="px-1.5 py-0.5 rounded bg-white/5 text-[9px] font-mono text-slate-400" title="Application version">
+      v{version}
+    </span>
+  );
+}
 
 function ModeTag() {
   const labMode = useAuthStore((s) => s.labMode);
@@ -62,7 +87,10 @@ export function AppShell({ children, title, subtitle, actions }: Props) {
           </div>
           <div className="min-w-0">
             <p className="text-sm font-bold text-white leading-tight">Proctify</p>
-            <ModeTag />
+            <div className="flex items-center gap-1.5">
+              <ModeTag />
+              <VersionBadge />
+            </div>
           </div>
         </div>
 

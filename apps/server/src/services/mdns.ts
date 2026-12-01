@@ -19,7 +19,7 @@ export function initMDNS(): void {
       type: MDNS_SERVICE.NAME,
       port,
       txt: {
-        version: "1.0.0",
+        version: process.env.APP_VERSION ?? "1.3.0",
         labName,
       },
     });

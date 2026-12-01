@@ -23,9 +23,25 @@ import {
   signCertificateQr,
 } from "../../utils/security";
 import { reconcileSession } from "../../services/gradingService";
+import { createDatabaseBackup } from "../../services/backupService";
+import { generateMcqSet } from "../../services/mcqService";
 
 // In-memory heartbeat watchdog map  sessionId → timer
 const heartbeatMap = new Map<string, NodeJS.Timeout>();
+
+// Live per-session runtime state used for teacher-facing realtime events.
+interface SessionRuntime {
+  examId: string;
+  currentQuestionIndex: number;
+  answeredCount: number;
+  focusState: boolean;
+  kioskLocked: boolean;
+  lastSeen: number;
+}
+const sessionRuntime = new Map<string, SessionRuntime>();
+
+/** Interval handle for the realtime ticker (started once in socket/index.ts) */
+let realtimeTicker: NodeJS.Timeout | null = null;
 
 // Allowed iframe/frame origins — only our own renderer
 const ALLOWED_ORIGINS = new Set(["null", "file://", "http://localhost:5173", "http://localhost:5174"]);
@@ -86,7 +102,12 @@ export function registerMainNamespace(nsp: Namespace): void {
     socket.on(EVENTS.STUDENT_LOGIN, async (payload, callback) => {
       const { examId, fullName, registerNumber, year, systemNo, hardwareToken, clientMode } = payload;
 
-      const machine = await prisma.labMachine.findUnique({ where: { hardwareToken } });
+      const machine = await resolveMachine({
+        hardwareToken,
+        systemNo,
+        clientMode,
+        ipAddress: socket.handshake.address,
+      });
       if (!machine?.isActive) {
         callback({ success: false, error: "Machine not authorized", code: "MACHINE_BLOCKED" });
         return;
@@ -96,9 +117,23 @@ export function registerMainNamespace(nsp: Namespace): void {
         callback({ success: false, error: "Exam is not currently open", code: "EXAM_CLOSED" });
         return;
       }
-      const rosterEntry = await prisma.rosterEntry.findUnique({
+      let rosterEntry = await prisma.rosterEntry.findUnique({
         where: { examId_registerNumber: { examId, registerNumber } },
       });
+      if (!rosterEntry && webTestEnabled() && clientMode === "BROWSER") {
+        // The built-in web test client (GET /test) may join ahead of a roster
+        // upload. Only browser sessions from the test page auto-enrol, and the
+        // behaviour can be disabled with PROCTIFY_WEB_TEST=0.
+        rosterEntry = await prisma.rosterEntry.create({
+          data: {
+            examId,
+            fullName: String(fullName ?? "Web Test Student").slice(0, 200),
+            registerNumber,
+            year: String(year ?? "I Year").slice(0, 20),
+          },
+        });
+        logger.info("Web test client auto-enrolled in roster", { examId, registerNumber });
+      }
       if (!rosterEntry) {
         callback({ success: false, error: "Student not found in roster", code: "NOT_IN_ROSTER" });
         return;
@@ -158,17 +193,48 @@ export function registerMainNamespace(nsp: Namespace): void {
       nsp.to(ROOMS.exam(examId)).emit(EVENTS.DASHBOARD_SESSION_DELTA, {
         examId, session: serializeSession(session, rosterEntry),
       });
+
+      // Register runtime state + broadcast live lobby/heartbeat snapshots
+      sessionRuntime.set(session.id, {
+        examId,
+        currentQuestionIndex: 0,
+        answeredCount: 0,
+        focusState: true,
+        kioskLocked: false,
+        lastSeen: Date.now(),
+      });
+      void broadcastLobbyUpdate(nsp, examId);
+      void broadcastHeartbeat(nsp, session.id);
+
       logger.info("Student logged in", { registerNumber, systemNo, sessionId: session.id });
       startHeartbeatWatch(socket, session.id, examId);
     });
 
     // ── Heartbeat (with monotonic seq anti-replay) ────────────
-    socket.on(EVENTS.STUDENT_HEARTBEAT, async ({ sessionId, timestamp }) => {
+    socket.on(EVENTS.STUDENT_HEARTBEAT, async (payload: {
+      sessionId: string;
+      timestamp: string;
+      currentQuestionIndex?: number;
+      answeredCount?: number;
+      focusState?: boolean;
+    }) => {
+      const { sessionId } = payload;
       await prisma.studentSession.updateMany({
         where: { id: sessionId },
         data: { lastHeartbeatAt: new Date() },
       });
+
+      // Fold client-reported progress/focus into runtime state
+      const rt = sessionRuntime.get(sessionId);
+      if (rt) {
+        if (typeof payload.currentQuestionIndex === "number") rt.currentQuestionIndex = payload.currentQuestionIndex;
+        if (typeof payload.answeredCount === "number") rt.answeredCount = payload.answeredCount;
+        if (typeof payload.focusState === "boolean") rt.focusState = payload.focusState;
+        rt.lastSeen = Date.now();
+      }
+
       resetHeartbeatWatch(socket, sessionId, socket.data.examId ?? "");
+      void broadcastHeartbeat(nsp, sessionId);
     });
 
     // ── Request Next Question — correctIndex STRIPPED ─────────
@@ -309,6 +375,16 @@ export function registerMainNamespace(nsp: Namespace): void {
         examId: session.examId,
         session: serializeSession(updatedSession, null),
       });
+
+      // ── Live progress heartbeat for cards / progress bars ──
+      const rt = sessionRuntime.get(sessionId);
+      if (rt) {
+        rt.answeredCount = answered;
+        rt.currentQuestionIndex = answered;
+        rt.lastSeen = Date.now();
+      }
+      void broadcastHeartbeat(nsp, sessionId, answered);
+      void broadcastLobbyUpdate(nsp, session.examId);
     });
 
     // ── Exam Submit ───────────────────────────────────────────
@@ -369,6 +445,15 @@ export function registerMainNamespace(nsp: Namespace): void {
         timestamp: ts, forgiven: false,
       });
 
+      // Live proctor alert — drives toast/sound on the Live Monitor
+      nsp.to(ROOMS.exam(session.examId)).emit(EVENTS.PROCTOR_ALERT, {
+        examId: session.examId,
+        sessionId,
+        alertType: mapViolationToAlertType(violationType),
+        message: `${session.systemNo} · ${formatViolationType(violationType)}`,
+        timestamp: ts,
+      });
+
       // Forward to projector namespace
       nsp.server.of("/projector").to(ROOMS.projector(session.examId)).emit(EVENTS.DASHBOARD_VIOLATION_ALERT, {
         id: violation.id, sessionId, systemNo: session.systemNo,
@@ -389,6 +474,8 @@ export function registerMainNamespace(nsp: Namespace): void {
         where: { id: examId },
         data: { status: "PUBLISHED" },
       });
+      // Automated pre-exam snapshot (WAL-safe VACUUM INTO).
+      void createDatabaseBackup("pre-exam").catch(() => undefined);
       nsp.to(ROOMS.exam(examId)).emit(EVENTS.EXAM_LOBBY_OPENED, {
         examId,
         examTitle: exam.title,
@@ -397,11 +484,17 @@ export function registerMainNamespace(nsp: Namespace): void {
         strictSeatBinding: exam.strictSeatBinding,
         lockdownMode: exam.lockdownMode,
       });
+      nsp.to(ROOMS.exam(examId)).emit(EVENTS.EXAM_STATUS, {
+        examId, status: exam.status, timestamp: new Date().toISOString(),
+      });
+      void broadcastLobbyUpdate(nsp, examId);
       callback({ success: true });
     });
 
     socket.on(EVENTS.TEACHER_START_EXAM, async ({ examId }, callback) => {
       await prisma.exam.update({ where: { id: examId }, data: { status: "ACTIVE" } });
+      // Second snapshot right before students begin answering.
+      void createDatabaseBackup("exam-start").catch(() => undefined);
       const updated = await prisma.studentSession.updateMany({
         where: { examId, status: "WAITING" },
         data: { status: "ACTIVE", startedAt: new Date() },
@@ -411,12 +504,19 @@ export function registerMainNamespace(nsp: Namespace): void {
         message: "Exam has started. Good luck!",
         timestamp: new Date().toISOString(),
       });
+      nsp.to(ROOMS.exam(examId)).emit(EVENTS.EXAM_STATUS, {
+        examId, status: "ACTIVE", timestamp: new Date().toISOString(),
+      });
+      void broadcastLobbyUpdate(nsp, examId);
       callback({ success: true, data: { startedCount: updated.count } });
     });
 
     socket.on(EVENTS.TEACHER_PAUSE_EXAM, async ({ examId, reason }, callback) => {
       await prisma.exam.update({ where: { id: examId }, data: { status: "PAUSED" } });
       nsp.to(ROOMS.exam(examId)).emit(EVENTS.EXAM_PAUSED, { examId, reason, timestamp: new Date().toISOString() });
+      nsp.to(ROOMS.exam(examId)).emit(EVENTS.EXAM_STATUS, {
+        examId, status: "PAUSED", timestamp: new Date().toISOString(),
+      });
       callback({ success: true });
     });
 
@@ -424,6 +524,9 @@ export function registerMainNamespace(nsp: Namespace): void {
       await prisma.exam.update({ where: { id: examId }, data: { status: "ACTIVE" } });
       nsp.to(ROOMS.exam(examId)).emit(EVENTS.EXAM_RESUMED, {
         examId, timeRemainingSeconds: 0, timestamp: new Date().toISOString(),
+      });
+      nsp.to(ROOMS.exam(examId)).emit(EVENTS.EXAM_STATUS, {
+        examId, status: "ACTIVE", timestamp: new Date().toISOString(),
       });
       callback({ success: true });
     });
@@ -448,6 +551,165 @@ export function registerMainNamespace(nsp: Namespace): void {
         newEndTime: new Date(Date.now() + additionalMinutes * 60000).toISOString(),
       });
       callback({ success: true });
+    });
+
+    // ── Teacher: push warning banner to a kiosk ───────────────
+    socket.on(EVENTS.TEACHER_SEND_WARNING, async ({ examId, sessionId, message }, callback) => {
+      const text = (message ?? "").trim() || "Please keep your attention on the exam screen.";
+      nsp.to(ROOMS.session(sessionId)).emit(EVENTS.SESSION_WARNING, {
+        sessionId,
+        message: text,
+        timestamp: new Date().toISOString(),
+      });
+      logger.info("Teacher warning sent", { examId, sessionId, teacherId: socket.data.teacherId });
+      callback({ success: true });
+    });
+
+    // ── Teacher: lock / unlock one kiosk ──────────────────────
+    socket.on(EVENTS.TEACHER_LOCK_KIOSK, async ({ examId, sessionId, locked }, callback) => {
+      const rt = sessionRuntime.get(sessionId);
+      if (rt) { rt.kioskLocked = locked; rt.lastSeen = Date.now(); }
+      nsp.to(ROOMS.session(sessionId)).emit(EVENTS.SESSION_KIOSK_LOCK, {
+        sessionId,
+        locked,
+        reason: locked ? "Input locked by invigilator" : undefined,
+      });
+      logger.info("Kiosk lock changed", { examId, sessionId, locked });
+      callback({ success: true });
+    });
+
+    // ── Teacher: save CCTV calibration zones ──────────────────
+    socket.on(EVENTS.CCTV_SAVE_CALIBRATION, async (payload, callback) => {
+      const teacherId = socket.data.teacherId as string | undefined;
+      const { examId, cameraSource, frameWidth, frameHeight, zones } = (payload ?? {}) as {
+        examId?: string;
+        cameraSource?: string;
+        frameWidth?: number;
+        frameHeight?: number;
+        zones?: Array<{ systemNo: string; polygon: Array<{ x: number; y: number }> }>;
+      };
+
+      if (!teacherId) { callback({ success: false, error: "Teacher authentication required" }); return; }
+      if (!examId || !Array.isArray(zones) || zones.length === 0) {
+        callback({ success: false, error: "At least one calibration zone is required" });
+        return;
+      }
+
+      const exam = await prisma.exam.findFirst({ where: { id: examId, teacherId } });
+      if (!exam) { callback({ success: false, error: "Exam not found" }); return; }
+
+      try {
+        const data = {
+          cameraSource: String(cameraSource ?? "0"),
+          frameWidth: Math.max(1, Number(frameWidth) || 1280),
+          frameHeight: Math.max(1, Number(frameHeight) || 720),
+          zonesJson: JSON.stringify(zones),
+        };
+
+        await prisma.cCTVCalibration.upsert({
+          where: { examId },
+          update: data,
+          create: { examId, ...data },
+        });
+
+        // Hand the zones to the vision worker so detections map to seats.
+        nsp.server.of("/cctv").emit("cctv:calibration", {
+          examId,
+          cameraSource: data.cameraSource,
+          frameWidth: data.frameWidth,
+          frameHeight: data.frameHeight,
+          zones,
+          timestamp: new Date().toISOString(),
+        });
+
+        logger.info("CCTV calibration saved", { examId, zones: zones.length });
+        callback({ success: true, data: { saved: true, zones: zones.length } });
+      } catch (err) {
+        logger.error("CCTV calibration save failed", { error: (err as Error).message });
+        callback({ success: false, error: "Could not save calibration" });
+      }
+    });
+
+    // ── Teacher: start/stop the live CCTV feed ────────────────
+    socket.on(EVENTS.CCTV_TOGGLE_LIVE_FEED, ({ enabled }, callback) => {
+      nsp.server.of("/cctv").emit("cctv:liveFeed", {
+        enabled: Boolean(enabled),
+        timestamp: new Date().toISOString(),
+      });
+      callback({ success: true });
+    });
+
+    // ── Teacher: PDF → MCQ generation (AI or offline rules) ────
+    socket.on(EVENTS.MCQ_GENERATE, async (payload, callback) => {
+      const teacherId = socket.data.teacherId as string | undefined;
+      if (!teacherId) {
+        callback({ success: false, error: "Teacher authentication required" });
+        return;
+      }
+
+      const {
+        examId, pdfText, targetCount, mode, onlineProvider, apiKey, offlineModel,
+        difficultyDistribution,
+      } = (payload ?? {}) as {
+        examId?: string;
+        pdfText?: string;
+        targetCount?: number;
+        mode?: "online" | "offline";
+        onlineProvider?: "openai" | "groq" | "gemini";
+        apiKey?: string;
+        offlineModel?: string;
+        difficultyDistribution?: { easy: number; medium: number; hard: number };
+      };
+
+      if (!examId || !pdfText || pdfText.trim().length < 50) {
+        callback({
+          success: false,
+          error: "Extracted PDF text is too short to generate questions",
+        });
+        return;
+      }
+
+      const exam = await prisma.exam.findFirst({ where: { id: examId, teacherId } });
+      if (!exam) {
+        callback({ success: false, error: "Exam not found" });
+        return;
+      }
+
+      const target = Math.max(5, Math.min(100, Number(targetCount) || 20));
+      const dist = difficultyDistribution ?? { easy: 40, medium: 40, hard: 20 };
+      callback({ success: true, data: { jobId: `${examId}-${Date.now()}` } });
+
+      try {
+        const result = await generateMcqSet({
+          pdfText,
+          targetCount: target,
+          mode: mode === "online" ? "online" : "offline",
+          onlineProvider,
+          apiKey,
+          offlineModel,
+          difficultyDistribution: dist,
+          onProgress: (progress) => {
+            socket.emit(EVENTS.MCQ_GENERATION_PROGRESS, { examId, ...progress });
+          },
+        });
+
+        socket.emit(EVENTS.MCQ_GENERATION_COMPLETE, {
+          examId,
+          questions: result.questions,
+          duplicatesRemoved: result.duplicatesRemoved,
+          totalGenerated: result.questions.length,
+          source: result.source,
+          note: result.note,
+        });
+      } catch (err) {
+        socket.emit(EVENTS.MCQ_GENERATION_PROGRESS, {
+          examId,
+          stage: "ERROR",
+          generated: 0,
+          target,
+          error: (err as Error).message,
+        });
+      }
     });
 
     socket.on(EVENTS.TEACHER_REQUEST_GRID, async ({ examId }, callback) => {
@@ -555,6 +817,174 @@ export function registerMainNamespace(nsp: Namespace): void {
       logger.debug("Socket disconnected", { id: socket.id, role: socket.data.role });
     });
   });
+}
+
+// ── Built-in web test client support ──────────────────────────
+
+/** Enabled by default; PROCTIFY_WEB_TEST=0 locks the server to kiosks only. */
+function webTestEnabled(): boolean {
+  return process.env.PROCTIFY_WEB_TEST !== "0";
+}
+
+/** Deterministic, locally-administered MAC for an auto-provisioned browser. */
+function deriveTestMac(systemNo: string): string {
+  const digest = crypto.createHash("sha1").update(`web-test:${systemNo}`).digest("hex");
+  const octets = [digest.slice(0, 2), digest.slice(2, 4), digest.slice(4, 6), digest.slice(6, 8), digest.slice(8, 10)];
+  return ["02", ...octets].join(":");
+}
+
+/**
+ * Resolve a lab machine for a login. Browser clients from the built-in /test
+ * page are auto-provisioned so a TV/laptop can join without machine setup.
+ */
+async function resolveMachine(params: {
+  hardwareToken: string;
+  systemNo: string;
+  clientMode: "KIOSK" | "BROWSER";
+  ipAddress?: string;
+}) {
+  const existing = await prisma.labMachine.findUnique({
+    where: { hardwareToken: params.hardwareToken },
+  });
+  if (existing?.isActive) return existing;
+  if (!webTestEnabled() || params.clientMode !== "BROWSER") return existing;
+
+  const systemNo = params.systemNo || "WEB-TEST";
+  const machine = await prisma.labMachine.upsert({
+    where: { systemNo },
+    update: {
+      isActive: true,
+      hardwareToken: params.hardwareToken,
+      ipAddress: params.ipAddress ?? "127.0.0.1",
+    },
+    create: {
+      systemNo,
+      machineName: `Web Client (${systemNo})`,
+      macAddress: deriveTestMac(systemNo),
+      ipAddress: params.ipAddress ?? "127.0.0.1",
+      hardwareToken: params.hardwareToken,
+      isActive: true,
+      row: 99,
+      col: 0,
+    },
+  });
+  logger.info("Web test client machine auto-provisioned", { systemNo });
+  return machine;
+}
+
+// ── Realtime broadcast helpers ─────────────────────────────────
+
+/** Push a lobby summary to every teacher watching this exam. */
+async function broadcastLobbyUpdate(nsp: Namespace, examId: string): Promise<void> {
+  if (!examId) return;
+  const [totalCount, activeCount, connectedStudentCount] = await Promise.all([
+    prisma.studentSession.count({ where: { examId } }),
+    prisma.studentSession.count({ where: { examId, status: "ACTIVE" } }),
+    prisma.studentSession.count({
+      where: {
+        examId,
+        lastHeartbeatAt: { gte: new Date(Date.now() - 35_000) },
+      },
+    }),
+  ]);
+  nsp.to(ROOMS.exam(examId)).emit(EVENTS.LOBBY_UPDATED, {
+    examId, activeCount, totalCount, connectedStudentCount,
+  });
+}
+
+/** Push a single session's live progress snapshot to the exam room. */
+async function broadcastHeartbeat(
+  nsp: Namespace, sessionId: string, answeredOverride?: number
+): Promise<void> {
+  const session = await prisma.studentSession.findUnique({
+    where: { id: sessionId },
+    select: {
+      id: true, examId: true, status: true, timeExtensionMinutes: true,
+      startedAt: true, lastHeartbeatAt: true,
+    },
+  });
+  if (!session) return;
+
+  const [answeredCount, totalQuestions, exam] = await Promise.all([
+    prisma.answerRecord.count({ where: { sessionId } }),
+    prisma.mCQQuestion.count({ where: { examId: session.examId } }),
+    prisma.exam.findUnique({
+      where: { id: session.examId },
+      select: { durationMinutes: true },
+    }),
+  ]);
+
+  const answered = answeredOverride ?? answeredCount;
+  const durationSec = (exam?.durationMinutes ?? 60) * 60 +
+    (session.timeExtensionMinutes ?? 0) * 60;
+  const elapsedSec = session.startedAt
+    ? Math.floor((Date.now() - session.startedAt.getTime()) / 1000)
+    : 0;
+
+  const rt = sessionRuntime.get(sessionId);
+  if (rt) {
+    rt.answeredCount = answered;
+    rt.currentQuestionIndex = answered;
+    rt.lastSeen = Date.now();
+  }
+
+  nsp.to(ROOMS.exam(session.examId)).emit(EVENTS.STUDENT_HEARTBEAT_SERVER, {
+    sessionId,
+    currentQuestionIndex: answered,
+    answeredCount: answered,
+    focusState: rt?.focusState ?? true,
+    timeLeftSeconds: Math.max(0, durationSec - elapsedSec),
+    // Extra fields used by the teacher grid (harmless for students)
+    totalQuestions,
+    kioskLocked: rt?.kioskLocked ?? false,
+  } as never);
+}
+
+/** Map a raw violation type onto a proctor alert category. */
+function mapViolationToAlertType(
+  vt: string
+): "TAB_SWITCH" | "FULLSCREEN_EXIT" | "VM_DETECTED" | "MONITOR_CHANGE" | "CCTV_ALERT" {
+  const t = vt.toUpperCase();
+  if (t.includes("TAB")) return "TAB_SWITCH";
+  if (t.includes("FULLSCREEN")) return "FULLSCREEN_EXIT";
+  if (t.includes("VM") || t.includes("VIRTUAL")) return "VM_DETECTED";
+  if (t.includes("MONITOR")) return "MONITOR_CHANGE";
+  return "CCTV_ALERT";
+}
+
+/**
+ * Periodic realtime ticker — keeps teacher dashboards live without
+ * any manual refresh. Runs every 4s while at least one exam is ACTIVE.
+ */
+export function startRealtimeTicker(nsp: Namespace): void {
+  if (realtimeTicker) return;
+  realtimeTicker = setInterval(() => {
+    void tickRealtime(nsp);
+  }, 4_000);
+  realtimeTicker.unref?.();
+  logger.info("Realtime ticker started (4s) — lobby + heartbeat broadcasts");
+}
+
+async function tickRealtime(nsp: Namespace): Promise<void> {
+  try {
+    const activeExams = await prisma.exam.findMany({
+      where: { status: { in: ["PUBLISHED", "ACTIVE", "PAUSED"] } },
+      select: { id: true },
+    });
+    for (const exam of activeExams) {
+      await broadcastLobbyUpdate(nsp, exam.id);
+    }
+
+    const liveSessions = await prisma.studentSession.findMany({
+      where: { status: "ACTIVE" },
+      select: { id: true },
+    });
+    for (const s of liveSessions) {
+      await broadcastHeartbeat(nsp, s.id);
+    }
+  } catch (err) {
+    logger.error("Realtime tick failed", { error: (err as Error).message });
+  }
 }
 
 // ── Helpers ───────────────────────────────────────────────────

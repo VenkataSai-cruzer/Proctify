@@ -18,6 +18,8 @@ import { exportRouter } from "./routes/export";
 import { studentRouter } from "./routes/student";
 import { saexamRouter } from "./routes/saexam";
 import { updatesRouter } from "./routes/updates";
+import { testClientRouter } from "./routes/testClient";
+import { selftestRouter } from "./routes/selftest";
 import { checkDatabase } from "./db/bootstrap";
 import { logger } from "./utils/logger";
 
@@ -68,8 +70,9 @@ app.get("/health", async (_req, res) => {
     status: db.ok ? "ok" : "degraded",
     service: "secureassess-server",
     labName: process.env.LAB_NAME ?? "SecureAssess Lab",
-    version: process.env.APP_VERSION ?? "1.1.0",
+    version: process.env.APP_VERSION ?? "1.3.0",
     embedded: process.env.EMBEDDED_SERVER === "1",
+    webTest: process.env.PROCTIFY_WEB_TEST !== "0",
     db: { ok: db.ok, tables: db.tables, error: db.error },
     uptimeMs: Date.now() - startedAt,
     timestamp: new Date().toISOString(),
@@ -89,6 +92,12 @@ app.use("/api/export",  exportRouter);
 app.use("/api/student", studentRouter);
 app.use("/api/saexam",  saexamRouter);
 app.use("/updates",    updatesRouter);
+
+// ── Built-in Student Web Client (GET /test) ───────────────────
+// Self-contained page + unauthenticated helpers so a Smart TV browser on the
+// LAN can join the lobby. Selftest routes 404 unless PROCTIFY_SELFTEST=1.
+app.use(testClientRouter);
+app.use(selftestRouter);
 
 // ── Serve static exports ──────────────────────────────────────
 app.use("/exports", express.static(process.env.EXPORTS_DIR ?? path.join(process.cwd(), "exports")));
